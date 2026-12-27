@@ -1,16 +1,14 @@
-"""第一阶段最小单轮 Agent Loop：一次 send 只处理一个问题，最多循环 8 次模型调用。"""
+"""一次 send 是一轮用户对话；一次推理可以要求执行多个工具。"""
 
 from collections.abc import Callable
 import os
 import platform
 from typing import Any
 
-MAX_STEPS = 8
 SYSTEM = (
     "你是编程助手。查询本机信息时必须调用 command 工具。"
     "查询运行时版本时传入 command=runtime_version，按工具返回的完整版本回答，不要猜测。"
 )
-DESCRIPTION = "list_files 列出当前目录最多 50 个非隐藏条目；runtime_version 查询 Python 版本。"
 SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["command"],
@@ -19,6 +17,7 @@ SCHEMA: dict[str, Any] = {
         "command": {"type": "string", "enum": ["list_files", "runtime_version"]},
     },
 }
+DESCRIPTION = "list_files 列出当前目录最多 50 个非隐藏条目；runtime_version 查询 Python 版本。"
 
 
 class Call:
@@ -45,7 +44,7 @@ class Reply:
     def __init__(self, text: str, calls: list[Call], items: list[dict[str, Any]]) -> None:
         self.text = text
         self.calls = calls
-        # 保留 Anthropic 原生 assistant 消息块，确保下一轮回填 tool_result 时 ID 能对齐。
+        # 保留每种协议原生的助手消息，尤其是工具 ID 和推理签名。
         self.items = items
 
     def __repr__(self) -> str:
@@ -57,12 +56,14 @@ class Reply:
         return self.text == other.text and self.calls == other.calls and self.items == other.items
 
 
-# 类似 Java 的函数式接口 LlmClient.complete(messages) -> Reply。
-CompleteFn = Callable[[list[dict[str, Any]]], Reply]
+# 类似 Java 的 Consumer<String>，流式输出时每收到一段文本就回调一次。
+TextCallback = Callable[[str], None]
+# 类似 Java 的函数式接口 LlmClient.chat(history, onText) -> Reply。
+CompleteFn = Callable[[list[dict[str, Any]], TextCallback | None], Reply]
 
 
 def execute(call: Call) -> tuple[str, bool]:
-    """只允许两项固定只读操作，任何模型输入都不会进入 shell。"""
+    """只允许固定操作，任何模型输入均不进入 shell。"""
     if call.name != "command" or not isinstance(call.args, dict) or set(call.args) != {"command"}:
         return "未知工具或参数无效", True
     match call.args["command"]:
@@ -85,42 +86,46 @@ def execute(call: Call) -> tuple[str, bool]:
             return "不支持的 command", True
 
 
-def tool_results(calls: list[Call]) -> dict[str, Any]:
-    """依次执行本轮模型请求的全部工具，拼装为 Anthropic 协议的 tool_result 用户消息。"""
-    blocks: list[dict[str, Any]] = []
+def tool_results(protocol: str, calls: list[Call]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
     for call in calls:
-        text, is_error = execute(call)
-        blocks.append(
-            {
-                "type": "tool_result",
-                "tool_use_id": call.id,
-                "content": text,
-                "is_error": is_error,
-            }
-        )
-    return {"role": "user", "content": blocks}
+        text, error = execute(call)
+        if protocol == "chat":
+            items.append({"role": "tool", "tool_call_id": call.id, "content": text})
+        elif protocol == "responses":
+            items.append({"type": "function_call_output", "call_id": call.id, "output": text})
+        else:
+            items.append({"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": error})
+    if protocol == "anthropic":
+        return [{"role": "user", "content": items}]
+    return items
 
 
 class Agent:
-    """最小单轮 Agent：每次 send 创建全新 messages，不保留跨轮记忆。"""
-
-    def __init__(self, complete: CompleteFn) -> None:
+    def __init__(self, protocol: str, complete: CompleteFn):
+        self.protocol = protocol
         self.complete = complete
+        self.history: list[dict[str, Any]] = []
 
-    def send(self, question: str) -> str:
+    def reset(self) -> None:
+        self.history.clear()
+
+    def send(self, question: str, on_text: TextCallback | None = None) -> str:
         if not question.strip():
             raise ValueError("问题不能为空")
-        messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
-        for step in range(MAX_STEPS):
-            reply = self.complete(messages)
-            # extend 相当于 Java List.addAll，把助手回复原文（含 tool_use 块）追加到上下文。
-            messages.extend(reply.items)
+        pending = self.history.copy()
+        pending.append({"role": "user", "content": question})
+        for step in range(8):
+            # complete 对应 Java 的 LlmClient.chat，on_text 对应 Consumer<String>。
+            reply = self.complete(pending, on_text)
+            pending.extend(reply.items)
             if not reply.calls:
                 if not reply.text.strip():
                     raise ValueError("模型回复为空")
+                self.history = pending  # 成功后才提交本轮历史
                 return reply.text
-            if step == MAX_STEPS - 1:
+            if step == 7:
                 break
-            # 回填全部工具执行结果，进入下一次推理。
-            messages.append(tool_results(reply.calls))
-        raise RuntimeError(f"已达到 {MAX_STEPS} 次模型调用上限")
+            # extend 相当于 Java 的 addAll，下一次推理会看到这些工具结果。
+            pending.extend(tool_results(self.protocol, reply.calls))
+        raise RuntimeError("已达到 8 次模型调用上限")
