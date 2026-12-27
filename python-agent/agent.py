@@ -1,4 +1,4 @@
-"""一次 send 是一轮用户对话；支持工具审批、审计日志、会话持久化与上下文自动压缩。"""
+"""一次 send 是一轮用户对话；支持工具审批、审计日志、会话持久化、上下文压缩、事件总线、插件与 Hook 管道。"""
 
 from collections.abc import Callable
 import copy
@@ -7,6 +7,18 @@ from pathlib import Path
 import time
 from typing import Any
 
+from events import (
+    EVENT_COMPACTION,
+    EVENT_LLM_REQUEST,
+    EVENT_LLM_RESPONSE,
+    EVENT_TOOL_AFTER,
+    EVENT_TOOL_BEFORE,
+    EVENT_TURN_END,
+    EVENT_TURN_START,
+    EventBus,
+)
+from hooks import HookRegistry, ToolAfterContext, ToolHookContext
+from plugins import PluginManager
 from session import (
     CompactionResult,
     ContextStats,
@@ -30,8 +42,6 @@ from tools import (
     DECISION_DENY,
     RISK_READ_ONLY,
     build_approval_request,
-    execute_tool,
-    get_tool_spec,
     resolve_workspace_root,
 )
 
@@ -288,6 +298,9 @@ class Agent:
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         compact_trigger_ratio: float = DEFAULT_COMPACT_TRIGGER_RATIO,
         keep_recent_turns: int = DEFAULT_KEEP_RECENT_TURNS,
+        event_bus: EventBus | None = None,
+        hook_registry: HookRegistry | None = None,
+        plugin_manager: PluginManager | None = None,
     ) -> None:
         if max_context_tokens <= 0:
             raise ValueError("max_context_tokens 必须大于 0")
@@ -315,6 +328,15 @@ class Agent:
         self.session_approved_tools: set[str] = set()
         # 统计本会话的模型请求次数、Token 用量与累计耗时，reset() 时清零。
         self.usage = SessionUsage()
+        # Stage 5：统一接线事件总线、Hook 管道与插件管理器（默认提供空实例，保持旧调用零侵入）。
+        if plugin_manager is not None:
+            self.plugin_manager = plugin_manager
+            self.event_bus = event_bus if event_bus is not None else plugin_manager.event_bus
+            self.hook_registry = hook_registry if hook_registry is not None else plugin_manager.hook_registry
+        else:
+            self.event_bus = event_bus if event_bus is not None else EventBus()
+            self.hook_registry = hook_registry if hook_registry is not None else HookRegistry()
+            self.plugin_manager = PluginManager(event_bus=self.event_bus, hook_registry=self.hook_registry)
 
     def reset(self) -> None:
         self.history.clear()
@@ -406,6 +428,23 @@ class Agent:
         )
         return new_history, result, summary_usage
 
+    def _emit_compaction_event(self, trigger: str, result: CompactionResult) -> None:
+        self.event_bus.emit(
+            EVENT_COMPACTION,
+            session_id=self.session_id,
+            step=0,
+            data={
+                "trigger": trigger,
+                "before_messages": result.before_messages,
+                "after_messages": result.after_messages,
+                "before_tokens": result.before_tokens,
+                "after_tokens": result.after_tokens,
+                "summarized_turns": result.summarized_turns,
+                "kept_turns": result.kept_turns,
+                "used_fallback": result.used_fallback,
+            },
+        )
+
     def compact(self, keep_recent_turns: int | None = None) -> CompactionResult:
         keep = self.keep_recent_turns if keep_recent_turns is None else keep_recent_turns
         new_history, result, summary_usage = self._run_compaction(self.history, keep)
@@ -417,6 +456,7 @@ class Agent:
             self.updated_at = utc_now_iso()
             if self.session_store is not None:
                 self.session_store.save(self.to_session_record())
+            self._emit_compaction_event("manual", result)
         return result
 
     def _emit_audit(
@@ -442,19 +482,99 @@ class Agent:
         )
         self.audit_logger(event)
 
-    def _run_call(self, call: Call) -> tuple[str, bool]:
+    def _run_call(self, call: Call, step: int = 0) -> tuple[str, bool]:
         started_at = time.monotonic()
-        spec = get_tool_spec(call.name)
+        spec = self.plugin_manager.get_tool_spec(call.name)
         if spec is None:
             message = f"未知工具：{call.name}"
+            safe_args = call.args if isinstance(call.args, dict) else {}
+            self.event_bus.emit(
+                EVENT_TOOL_BEFORE,
+                session_id=self.session_id,
+                step=step,
+                data={"tool_name": call.name, "risk": "unknown", "args": safe_args},
+            )
             self._emit_audit(call.name, "unknown", "rejected", started_at, True, message)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            self.event_bus.emit(
+                EVENT_TOOL_AFTER,
+                session_id=self.session_id,
+                step=step,
+                data={
+                    "tool_name": call.name,
+                    "risk": "unknown",
+                    "decision": "rejected",
+                    "error": True,
+                    "duration_ms": duration_ms,
+                },
+            )
             return message, True
         if not isinstance(call.args, dict):
             message = "工具参数必须是 JSON 对象"
+            self.event_bus.emit(
+                EVENT_TOOL_BEFORE,
+                session_id=self.session_id,
+                step=step,
+                data={"tool_name": call.name, "risk": spec.risk, "args": {}},
+            )
             self._emit_audit(call.name, spec.risk, "rejected", started_at, True, message)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            self.event_bus.emit(
+                EVENT_TOOL_AFTER,
+                session_id=self.session_id,
+                step=step,
+                data={
+                    "tool_name": call.name,
+                    "risk": spec.risk,
+                    "decision": "rejected",
+                    "error": True,
+                    "duration_ms": duration_ms,
+                },
+            )
             return message, True
 
-        request = build_approval_request(spec, call.args)
+        # 1. 发布 tool_before 事件
+        self.event_bus.emit(
+            EVENT_TOOL_BEFORE,
+            session_id=self.session_id,
+            step=step,
+            data={"tool_name": call.name, "risk": spec.risk, "args": dict(call.args)},
+        )
+
+        # 2. 依次运行 before_tool Hook（若任一拦截，直接短路，绝不触发审批与执行）
+        before_ctx = ToolHookContext(
+            session_id=self.session_id,
+            step=step,
+            tool_name=call.name,
+            risk=spec.risk,
+            args=dict(call.args),
+        )
+        hook_decision = self.hook_registry.run_before_tool(before_ctx)
+        if hook_decision.blocked:
+            reason = hook_decision.reason or "安全策略拒绝"
+            message = f"Hook 拦截了本次工具调用（{call.name}）：{reason}"
+            self._emit_audit(call.name, spec.risk, "blocked_by_hook", started_at, True, reason)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            self.event_bus.emit(
+                EVENT_TOOL_AFTER,
+                session_id=self.session_id,
+                step=step,
+                data={
+                    "tool_name": call.name,
+                    "risk": spec.risk,
+                    "decision": "blocked_by_hook",
+                    "error": True,
+                    "duration_ms": duration_ms,
+                    "blocked_by_hook": True,
+                    "reason": reason,
+                },
+            )
+            return message, True
+
+        effective_args = dict(hook_decision.args) if hook_decision.args is not None else dict(call.args)
+
+        # 3. 权限审批与工具执行（同时支持内置工具和插件注册的自定义工具）
+        request = build_approval_request(spec, effective_args)
         if spec.risk == RISK_READ_ONLY:
             decision = "auto_read_only"
         elif call.name in self.session_approved_tools:
@@ -462,6 +582,19 @@ class Agent:
         elif self.approver is None:
             message = f"用户拒绝了本次工具调用（{call.name}）"
             self._emit_audit(call.name, spec.risk, DECISION_DENY, started_at, True, request.summary)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            self.event_bus.emit(
+                EVENT_TOOL_AFTER,
+                session_id=self.session_id,
+                step=step,
+                data={
+                    "tool_name": call.name,
+                    "risk": spec.risk,
+                    "decision": DECISION_DENY,
+                    "error": True,
+                    "duration_ms": duration_ms,
+                },
+            )
             return message, True
         else:
             decision = self.approver(request)
@@ -470,16 +603,59 @@ class Agent:
             elif decision != DECISION_ALLOW_ONCE:
                 message = f"用户拒绝了本次工具调用（{call.name}）"
                 self._emit_audit(call.name, spec.risk, DECISION_DENY, started_at, True, request.summary)
+                duration_ms = int((time.monotonic() - started_at) * 1000)
+                self.event_bus.emit(
+                    EVENT_TOOL_AFTER,
+                    session_id=self.session_id,
+                    step=step,
+                    data={
+                        "tool_name": call.name,
+                        "risk": spec.risk,
+                        "decision": DECISION_DENY,
+                        "error": True,
+                        "duration_ms": duration_ms,
+                    },
+                )
                 return message, True
 
-        text, error = execute_tool(call.name, call.args, self.workspace_root)
+        text, error = self.plugin_manager.execute_tool(call.name, effective_args, self.workspace_root)
+
+        # 4. 依次运行 after_tool Hook，在返回模型前完成脱敏、改写或后置检查
+        exec_duration_ms = int((time.monotonic() - started_at) * 1000)
+        after_ctx = ToolAfterContext(
+            session_id=self.session_id,
+            step=step,
+            tool_name=call.name,
+            risk=spec.risk,
+            args=effective_args,
+            output=text,
+            error=error,
+            duration_ms=exec_duration_ms,
+        )
+        text = self.hook_registry.run_after_tool(after_ctx)
+
+        # 5. 记录审计并发布 tool_after 事件
         self._emit_audit(call.name, spec.risk, decision, started_at, error, request.summary)
+        final_duration_ms = int((time.monotonic() - started_at) * 1000)
+        self.event_bus.emit(
+            EVENT_TOOL_AFTER,
+            session_id=self.session_id,
+            step=step,
+            data={
+                "tool_name": call.name,
+                "risk": spec.risk,
+                "decision": decision,
+                "error": error,
+                "duration_ms": final_duration_ms,
+                "output_length": len(text),
+            },
+        )
         return text, error
 
-    def _tool_results(self, calls: list[Call]) -> list[dict[str, Any]]:
+    def _tool_results(self, calls: list[Call], step: int = 0) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for call in calls:
-            text, error = self._run_call(call)
+            text, error = self._run_call(call, step=step)
             if self.protocol == "chat":
                 items.append({"role": "tool", "tool_call_id": call.id, "content": text})
             elif self.protocol == "responses":
@@ -496,36 +672,86 @@ class Agent:
         pending = copy.deepcopy(self.history)
         pending.append({"role": "user", "content": question})
 
+        self.event_bus.emit(
+            EVENT_TURN_START,
+            session_id=self.session_id,
+            step=0,
+            data={"question_length": len(question), "history_messages": len(self.history)},
+        )
+
         auto_compacted = False
         pending_usage: list[tuple[Usage, int]] = []
-        threshold = int(self.max_context_tokens * self.compact_trigger_ratio)
-        if estimate_tokens(pending) >= threshold and len(group_history_turns(pending)) > self.keep_recent_turns:
-            compacted_history, comp_result, comp_usage = self._run_compaction(pending, self.keep_recent_turns)
-            if comp_result.compacted:
-                pending = compacted_history
-                auto_compacted = True
-                pending_usage.extend(comp_usage)
+        steps_executed = 0
+        try:
+            threshold = int(self.max_context_tokens * self.compact_trigger_ratio)
+            if estimate_tokens(pending) >= threshold and len(group_history_turns(pending)) > self.keep_recent_turns:
+                compacted_history, comp_result, comp_usage = self._run_compaction(pending, self.keep_recent_turns)
+                if comp_result.compacted:
+                    pending = compacted_history
+                    auto_compacted = True
+                    pending_usage.extend(comp_usage)
+                    self._emit_compaction_event("auto", comp_result)
 
-        for step in range(MAX_STEPS):
-            # complete 对应 Java 的 LlmClient.chat，on_text 对应 Consumer<String>。
-            reply = self.complete(pending, on_text)
-            pending_usage.append((reply.usage, reply.duration_ms))
-            pending.extend(reply.items)
-            if not reply.calls:
-                if not reply.text.strip():
-                    raise ValueError("模型回复为空")
-                # 事务式提交：只有整轮成功后才提交历史、用量、压缩计数并落盘，失败时全部回滚。
-                self.history = pending
-                for usage_item, duration_ms in pending_usage:
-                    self.usage.record(usage_item, duration_ms)
-                if auto_compacted:
-                    self.compactions += 1
-                self.updated_at = utc_now_iso()
-                if self.session_store is not None:
-                    self.session_store.save(self.to_session_record())
-                return reply.text
-            if step == MAX_STEPS - 1:
-                break
-            # extend 相当于 Java 的 addAll，下一次推理会看到这些工具结果。
-            pending.extend(self._tool_results(reply.calls))
-        raise RuntimeError(f"已达到 {MAX_STEPS} 次模型调用上限")
+            for step in range(MAX_STEPS):
+                step_no = step + 1
+                steps_executed = step_no
+                self.event_bus.emit(
+                    EVENT_LLM_REQUEST,
+                    session_id=self.session_id,
+                    step=step_no,
+                    data={
+                        "protocol": self.protocol,
+                        "model": self.model,
+                        "message_count": len(pending),
+                        "streaming": on_text is not None,
+                    },
+                )
+                # complete 对应 Java 的 LlmClient.chat，on_text 对应 Consumer<String>。
+                reply = self.complete(pending, on_text)
+                self.event_bus.emit(
+                    EVENT_LLM_RESPONSE,
+                    session_id=self.session_id,
+                    step=step_no,
+                    data={
+                        "tool_calls": len(reply.calls),
+                        "text_length": len(reply.text),
+                        "input_tokens": reply.usage.input_tokens,
+                        "output_tokens": reply.usage.output_tokens,
+                        "total_tokens": reply.usage.total_tokens,
+                        "duration_ms": reply.duration_ms,
+                    },
+                )
+                pending_usage.append((reply.usage, reply.duration_ms))
+                pending.extend(reply.items)
+                if not reply.calls:
+                    if not reply.text.strip():
+                        raise ValueError("模型回复为空")
+                    # 事务式提交：只有整轮成功后才提交历史、用量、压缩计数并落盘，失败时全部回滚。
+                    self.history = pending
+                    for usage_item, duration_ms in pending_usage:
+                        self.usage.record(usage_item, duration_ms)
+                    if auto_compacted:
+                        self.compactions += 1
+                    self.updated_at = utc_now_iso()
+                    if self.session_store is not None:
+                        self.session_store.save(self.to_session_record())
+                    self.event_bus.emit(
+                        EVENT_TURN_END,
+                        session_id=self.session_id,
+                        step=step_no,
+                        data={"success": True, "reply_length": len(reply.text)},
+                    )
+                    return reply.text
+                if step == MAX_STEPS - 1:
+                    break
+                # extend 相当于 Java 的 addAll，下一次推理会看到这些工具结果。
+                pending.extend(self._tool_results(reply.calls, step=step_no))
+            raise RuntimeError(f"已达到 {MAX_STEPS} 次模型调用上限")
+        except Exception as exc:
+            self.event_bus.emit(
+                EVENT_TURN_END,
+                session_id=self.session_id,
+                step=steps_executed,
+                data={"success": False, "error": str(exc)},
+            )
+            raise

@@ -1,6 +1,6 @@
 [project]
 name = "python-agent"
-version = "0.4.0"
+version = "0.5.0"
 description = "Production-oriented Python Coding Agent using official OpenAI and Anthropic SDKs."
 requires-python = ">=3.10"
 dependencies = [

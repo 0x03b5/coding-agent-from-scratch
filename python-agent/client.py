@@ -1,5 +1,6 @@
 """基于 OpenAI 与 Anthropic 官方 Python SDK 的多协议客户端（替代手写 urllib 与 SSE 解析）。"""
 
+from collections.abc import Callable
 import json
 import os
 import time
@@ -10,7 +11,7 @@ import anthropic
 import openai
 
 from agent import Call, Reply, SYSTEM, TextCallback, Usage
-from tools import TOOL_SPECS
+from tools import TOOL_SPECS, ToolSpec
 
 PROTOCOLS = ("chat", "responses", "anthropic")
 DEFAULT_TIMEOUT = 120.0
@@ -91,6 +92,8 @@ class Client:
         require_tool: bool = False,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        tool_specs: list[ToolSpec] | None = None,
+        tool_provider: Callable[[], list[ToolSpec]] | None = None,
     ) -> None:
         self.protocol = protocol
         self.base_url = base_url
@@ -99,8 +102,25 @@ class Client:
         self.require_tool = require_tool
         self.timeout = timeout
         self.max_retries = max_retries
+        self._tool_specs: list[ToolSpec] | None = list(tool_specs) if tool_specs is not None else None
+        self._tool_provider = tool_provider
         self._openai_client: openai.OpenAI | None = None
         self._anthropic_client: anthropic.Anthropic | None = None
+
+    def set_tool_specs(self, tool_specs: list[ToolSpec] | None) -> None:
+        """设置静态工具定义列表（None 表示回退到内置 6 工具）。"""
+        self._tool_specs = list(tool_specs) if tool_specs is not None else None
+
+    def set_tool_provider(self, provider: Callable[[], list[ToolSpec]] | None) -> None:
+        """绑定动态工具提供器（例如 PluginManager.all_tool_specs），每次请求自动包含插件工具。"""
+        self._tool_provider = provider
+
+    def active_tool_specs(self) -> list[ToolSpec]:
+        if self._tool_provider is not None:
+            return list(self._tool_provider())
+        if self._tool_specs is not None:
+            return list(self._tool_specs)
+        return list(TOOL_SPECS)
 
     def __repr__(self) -> str:
         return (
@@ -131,6 +151,8 @@ class Client:
         max_retries: int = DEFAULT_MAX_RETRIES,
         base_url: str | None = None,
         model: str | None = None,
+        tool_specs: list[ToolSpec] | None = None,
+        tool_provider: Callable[[], list[ToolSpec]] | None = None,
     ) -> "Client":
         if local:
             # --local 模式严格隔离云端密钥：只读取 LOCAL_* 环境变量，不读取 OPENAI_API_KEY / ANTHROPIC_API_KEY。
@@ -144,6 +166,8 @@ class Client:
                 key=resolved_key,
                 timeout=timeout,
                 max_retries=max_retries,
+                tool_specs=tool_specs,
+                tool_provider=tool_provider,
             )
         if protocol == "anthropic":
             raw_url = _first_non_empty(
@@ -171,6 +195,8 @@ class Client:
             key=resolved_key,
             timeout=timeout,
             max_retries=max_retries,
+            tool_specs=tool_specs,
+            tool_provider=tool_provider,
         )
 
     def _get_openai(self) -> openai.OpenAI:
@@ -210,7 +236,8 @@ class Client:
         return last.get("role") == "user" and isinstance(last.get("content"), str)
 
     def build_params(self, history: list[dict[str, Any]]) -> dict[str, Any]:
-        """构造传给官方 SDK 的请求参数字典（便于单测检查与调试）。"""
+        """构造传给官方 SDK 的请求参数字典（支持内置工具 + 插件动态注册的自定义工具）。"""
+        specs = self.active_tool_specs()
         if self.protocol == "anthropic":
             params: dict[str, Any] = {
                 "model": self.model,
@@ -219,7 +246,7 @@ class Client:
                 "max_tokens": 2048,
                 "tools": [
                     {"name": spec.name, "description": spec.description, "input_schema": spec.schema}
-                    for spec in TOOL_SPECS
+                    for spec in specs
                 ],
             }
             if self._should_require_tool(history):
@@ -240,7 +267,7 @@ class Client:
                         "description": spec.description,
                         "parameters": spec.schema,
                     }
-                    for spec in TOOL_SPECS
+                    for spec in specs
                 ],
             }
             if self._should_require_tool(history):
@@ -259,7 +286,7 @@ class Client:
                         "parameters": spec.schema,
                     },
                 }
-                for spec in TOOL_SPECS
+                for spec in specs
             ],
         }
         if self._should_require_tool(history):
