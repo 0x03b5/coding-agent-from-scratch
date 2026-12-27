@@ -13,7 +13,7 @@ import type {
 } from 'openai/resources/responses/responses';
 import { system } from './agent.ts';
 import type { Call, Complete, Emit, Item, Protocol, Reply, Usage } from './agent.ts';
-import { toolDefinitions } from './tools.ts';
+import { toolDefinitions, type ToolDefinition } from './tools.ts';
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_RETRIES = 3;
@@ -31,6 +31,8 @@ export type ClientConfig = {
   baseURL?: string;
   apiKey?: string;
   model?: string;
+  extraTools?: readonly ToolDefinition[];
+  getTools?: () => readonly ToolDefinition[];
 };
 
 export type ResolvedClientConfig = {
@@ -95,8 +97,10 @@ function shouldForceTool(requireTool: boolean, history: readonly Item[]): boolea
   return requireTool && last?.role === 'user' && typeof last.content === 'string';
 }
 
-function buildChatTools(): ChatCompletionFunctionTool[] {
-  return toolDefinitions.map((tool) => ({
+export function buildChatTools(
+  definitions: readonly ToolDefinition[] = toolDefinitions,
+): ChatCompletionFunctionTool[] {
+  return definitions.map((tool) => ({
     type: 'function',
     function: {
       name: tool.name,
@@ -106,8 +110,10 @@ function buildChatTools(): ChatCompletionFunctionTool[] {
   }));
 }
 
-function buildResponsesTools(): ResponsesFunctionTool[] {
-  return toolDefinitions.map((tool) => ({
+export function buildResponsesTools(
+  definitions: readonly ToolDefinition[] = toolDefinitions,
+): ResponsesFunctionTool[] {
+  return definitions.map((tool) => ({
     type: 'function',
     name: tool.name,
     description: tool.description,
@@ -116,8 +122,10 @@ function buildResponsesTools(): ResponsesFunctionTool[] {
   }));
 }
 
-function buildAnthropicTools(): AnthropicTool[] {
-  return toolDefinitions.map((tool) => ({
+export function buildAnthropicTools(
+  definitions: readonly ToolDefinition[] = toolDefinitions,
+): AnthropicTool[] {
+  return definitions.map((tool) => ({
     name: tool.name,
     description: tool.description,
     input_schema: tool.parameters as AnthropicTool['input_schema'],
@@ -240,6 +248,7 @@ async function completeChat(
   model: string,
   history: readonly Item[],
   forceTool: boolean,
+  definitions: readonly ToolDefinition[],
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
@@ -247,7 +256,7 @@ async function completeChat(
     { role: 'system', content: system },
     ...history,
   ] as unknown as ChatCompletionMessageParam[];
-  const tools = buildChatTools();
+  const tools = buildChatTools(definitions);
   const toolChoice = forceTool
     ? ({ type: 'function', function: { name: 'runtime_version' } } as const)
     : undefined;
@@ -355,11 +364,12 @@ async function completeResponses(
   model: string,
   history: readonly Item[],
   forceTool: boolean,
+  definitions: readonly ToolDefinition[],
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
   const input = history as unknown as ResponseInput;
-  const tools = buildResponsesTools();
+  const tools = buildResponsesTools(definitions);
   const toolChoice = forceTool
     ? ({ type: 'function', name: 'runtime_version' } as const)
     : undefined;
@@ -418,11 +428,12 @@ async function completeAnthropic(
   model: string,
   history: readonly Item[],
   forceTool: boolean,
+  definitions: readonly ToolDefinition[],
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
   const messages = history as unknown as MessageParam[];
-  const tools = buildAnthropicTools();
+  const tools = buildAnthropicTools(definitions);
   const toolChoice = forceTool ? ({ type: 'tool', name: 'runtime_version' } as const) : undefined;
 
   if (!emit) {
@@ -571,6 +582,16 @@ export function resolveClientConfig(
 
 export function client(protocol: Protocol, config: ClientConfig = {}): Complete {
   const resolved = resolveClientConfig(protocol, config);
+  // 支持通过插件动态追加自定义工具，并透传至全部三种协议。
+  const resolveTools = (): readonly ToolDefinition[] => {
+    if (config.getTools) {
+      return config.getTools();
+    }
+    if (config.extraTools && config.extraTools.length > 0) {
+      return [...toolDefinitions, ...config.extraTools];
+    }
+    return toolDefinitions;
+  };
 
   if (resolved.protocol === 'anthropic') {
     const anthropic = new Anthropic({
@@ -586,6 +607,7 @@ export function client(protocol: Protocol, config: ClientConfig = {}): Complete 
           resolved.model,
           history,
           shouldForceTool(resolved.requireTool, history),
+          resolveTools(),
           emit,
         );
       } catch (error) {
@@ -603,11 +625,12 @@ export function client(protocol: Protocol, config: ClientConfig = {}): Complete 
 
   return async (history, emit) => {
     const forceTool = shouldForceTool(resolved.requireTool, history);
+    const definitions = resolveTools();
     try {
       if (resolved.protocol === 'chat') {
-        return await completeChat(openai, resolved.model, history, forceTool, emit);
+        return await completeChat(openai, resolved.model, history, forceTool, definitions, emit);
       }
-      return await completeResponses(openai, resolved.model, history, forceTool, emit);
+      return await completeResponses(openai, resolved.model, history, forceTool, definitions, emit);
     } catch (error) {
       rethrowApiError(error);
     }

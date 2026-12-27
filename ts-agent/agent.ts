@@ -9,6 +9,9 @@ import {
   type CompactionResult,
   type ContextStats,
 } from './context.ts';
+import { EventBus } from './events.ts';
+import { HookRegistry } from './hooks.ts';
+import { PluginManager } from './plugins.ts';
 import {
   generateSessionId,
   SESSION_SCHEMA_VERSION,
@@ -60,12 +63,14 @@ export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
 // 相当于 Java 的 Function<ApprovalRequest, ApprovalDecision>（支持同步或异步返回）。
 export type Approver = (request: ApprovalRequest) => ApprovalDecision | Promise<ApprovalDecision>;
 
-// 结构化工具审计事件：每次工具调用（无论自动放行、审批通过或拒绝）都会记录。
+// 结构化工具审计事件：每次工具调用（无论自动放行、Hook 拦截、审批通过或拒绝）都会记录。
+export type AuditDecision = ApprovalDecision | 'auto' | 'blocked_by_hook';
+
 export type AuditEvent = {
   timestamp: string;
   toolName: string;
   risk: ToolRisk;
-  decision: ApprovalDecision | 'auto';
+  decision: AuditDecision;
   durationMs: number;
   error: boolean;
   summary: string;
@@ -82,6 +87,9 @@ export type AgentOptions = {
   maxContextTokens?: number;
   compactRatio?: number;
   keepRecentTurns?: number;
+  eventBus?: EventBus;
+  hookRegistry?: HookRegistry;
+  pluginManager?: PluginManager;
 };
 
 export const MAX_STEPS = 12;
@@ -136,6 +144,9 @@ export class Agent {
   private readonly maxContextTokens: number;
   private readonly compactRatio: number;
   private readonly keepRecentTurns: number;
+  private readonly eventBus: EventBus;
+  private readonly hookRegistry: HookRegistry;
+  private readonly pluginManager?: PluginManager;
   private readonly sessionApproved = new Set<string>();
   private sessionId: string;
   private createdAt: string;
@@ -167,8 +178,24 @@ export class Agent {
     this.maxContextTokens = maxContextTokens;
     this.compactRatio = compactRatio;
     this.keepRecentTurns = keepRecentTurns;
+    this.pluginManager = options.pluginManager;
+    this.eventBus = options.eventBus ?? options.pluginManager?.getEventBus() ?? new EventBus();
+    this.hookRegistry =
+      options.hookRegistry ?? options.pluginManager?.getHookRegistry() ?? new HookRegistry();
     this.sessionId = options.sessionId ? validateSessionId(options.sessionId) : generateSessionId();
     this.createdAt = new Date().toISOString();
+  }
+
+  getEventBus(): EventBus {
+    return this.eventBus;
+  }
+
+  getHookRegistry(): HookRegistry {
+    return this.hookRegistry;
+  }
+
+  getPluginManager(): PluginManager | undefined {
+    return this.pluginManager;
   }
 
   getSessionId(): string {
@@ -295,6 +322,10 @@ export class Agent {
     this.history = compacted.history;
     this.sessionUsage = nextUsage;
     this.compactions = nextCompactions;
+    this.eventBus.publish('compaction', this.sessionId, 0, {
+      trigger: 'manual',
+      ...compacted.result,
+    });
     return compacted.result;
   }
 
@@ -304,13 +335,23 @@ export class Agent {
     }
   }
 
-  private async runToolCalls(calls: Call[]): Promise<Item[]> {
+  private async runToolCalls(calls: Call[], step: number): Promise<Item[]> {
     const items: Item[] = [];
     for (const call of calls) {
       const summary = summarizeToolCall(call);
-      const definition = getToolDefinition(call.name);
+      const builtinDef = getToolDefinition(call.name);
+      const customTool = builtinDef ? undefined : this.pluginManager?.getTool(call.name);
+      const definition = builtinDef ?? customTool?.definition;
+
       if (!definition) {
         const message = '未知工具：' + call.name;
+        this.eventBus.publish('tool_before', this.sessionId, step, {
+          callId: call.id,
+          toolName: call.name,
+          risk: 'exec',
+          summary,
+          args: call.args,
+        });
         await this.logAudit({
           timestamp: new Date().toISOString(),
           toolName: call.name,
@@ -320,10 +361,67 @@ export class Agent {
           error: true,
           summary,
         });
+        this.eventBus.publish('tool_after', this.sessionId, step, {
+          callId: call.id,
+          toolName: call.name,
+          risk: 'exec',
+          decision: 'deny',
+          durationMs: 0,
+          error: true,
+          reason: message,
+        });
         items.push(formatToolResult(this.protocol, call.id, message, true));
         continue;
       }
 
+      // 1. 发布 tool_before 生命周期事件
+      this.eventBus.publish('tool_before', this.sessionId, step, {
+        callId: call.id,
+        toolName: call.name,
+        risk: definition.risk,
+        summary,
+        args: call.args,
+      });
+
+      // 2. 串行执行 beforeTool Hook；被拦截时跳过审批与执行，优雅返回错误结果让循环继续
+      const hookDecision = await this.hookRegistry.runBeforeTool({
+        sessionId: this.sessionId,
+        step,
+        toolName: call.name,
+        risk: definition.risk,
+        args: call.args,
+      });
+      if (hookDecision.block) {
+        const message = `Hook 拦截了本次工具调用（${call.name}）：${hookDecision.reason}`;
+        await this.logAudit({
+          timestamp: new Date().toISOString(),
+          toolName: call.name,
+          risk: definition.risk,
+          decision: 'blocked_by_hook',
+          durationMs: 0,
+          error: true,
+          summary,
+        });
+        this.eventBus.publish('tool_after', this.sessionId, step, {
+          callId: call.id,
+          toolName: call.name,
+          risk: definition.risk,
+          decision: 'blocked_by_hook',
+          durationMs: 0,
+          error: true,
+          reason: hookDecision.reason,
+        });
+        items.push(formatToolResult(this.protocol, call.id, message, true));
+        continue;
+      }
+
+      const effectiveArgs = hookDecision.args ?? call.args;
+      const effectiveCall: Call =
+        effectiveArgs === call.args ? call : { ...call, args: effectiveArgs };
+      const effectiveSummary =
+        effectiveCall === call ? summary : summarizeToolCall(effectiveCall);
+
+      // 3. 权限审批（read_only 自动放行；write / exec 走审批器）
       let decision: ApprovalDecision | 'auto' = 'auto';
       if (definition.risk !== 'read_only') {
         if (this.sessionApproved.has(call.name)) {
@@ -332,8 +430,8 @@ export class Agent {
           decision = await this.approver({
             toolName: call.name,
             risk: definition.risk,
-            summary,
-            args: call.args,
+            summary: effectiveSummary,
+            args: effectiveCall.args,
           });
           if (decision === 'allow_session') {
             this.sessionApproved.add(call.name);
@@ -346,7 +444,16 @@ export class Agent {
               decision: 'deny',
               durationMs: 0,
               error: true,
-              summary,
+              summary: effectiveSummary,
+            });
+            this.eventBus.publish('tool_after', this.sessionId, step, {
+              callId: call.id,
+              toolName: call.name,
+              risk: definition.risk,
+              decision: 'deny',
+              durationMs: 0,
+              error: true,
+              reason: message,
             });
             items.push(formatToolResult(this.protocol, call.id, message, true));
             continue;
@@ -354,24 +461,50 @@ export class Agent {
         }
       }
 
+      // 4. 执行内置工具或插件自定义工具
       const startedAt = Date.now();
       let text: string;
       let failed = false;
       try {
-        text = await executeTool(call, this.workspaceRoot);
+        text = customTool
+          ? await customTool.execute(effectiveCall.args, this.workspaceRoot)
+          : await executeTool(effectiveCall, this.workspaceRoot);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         text = '工具执行失败：' + detail;
         failed = true;
       }
+      const durationMs = Date.now() - startedAt;
+
+      // 5. 串行执行 afterTool Hook（检查、脱敏或改写输出）
+      text = await this.hookRegistry.runAfterTool({
+        sessionId: this.sessionId,
+        step,
+        toolName: call.name,
+        risk: definition.risk,
+        args: effectiveCall.args,
+        output: text,
+        error: failed,
+        durationMs,
+      });
+
       await this.logAudit({
         timestamp: new Date().toISOString(),
         toolName: call.name,
         risk: definition.risk,
         decision,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         error: failed,
-        summary,
+        summary: effectiveSummary,
+      });
+      this.eventBus.publish('tool_after', this.sessionId, step, {
+        callId: call.id,
+        toolName: call.name,
+        risk: definition.risk,
+        decision,
+        durationMs,
+        error: failed,
+        outputLength: text.length,
       });
       items.push(formatToolResult(this.protocol, call.id, text, failed));
     }
@@ -386,67 +519,104 @@ export class Agent {
     if (!question.trim()) {
       throw new Error('问题不能为空');
     }
-    // 在副本上推进本轮状态：若任意步骤失败，内存历史/用量/压缩计数及磁盘会话都不会被污染。
-    let pending: Item[] = [...this.history, { role: 'user', content: question }];
-    const pendingUsage: SessionUsage = { ...this.sessionUsage };
-    let pendingCompactions = this.compactions;
+    this.eventBus.publish('turn_start', this.sessionId, 0, { question });
 
-    const autoCompactThreshold = Math.floor(this.maxContextTokens * this.compactRatio);
-    if (estimateTokens(pending) >= autoCompactThreshold) {
-      const compacted = await compactHistory(pending, this.complete, {
-        keepRecentTurns: this.keepRecentTurns,
-      });
-      if (compacted.result.compacted) {
-        pending = compacted.history;
-        pendingCompactions += 1;
-        if (compacted.result.mode === 'llm') {
-          pendingUsage.requests += 1;
-          pendingUsage.totalLatencyMs += compacted.durationMs ?? 0;
-          if (compacted.usage) {
-            pendingUsage.inputTokens += compacted.usage.inputTokens;
-            pendingUsage.outputTokens += compacted.usage.outputTokens;
-            pendingUsage.totalTokens += compacted.usage.totalTokens;
+    let currentStep = 0;
+    try {
+      // 在副本上推进本轮状态：若任意步骤失败，内存历史/用量/压缩计数及磁盘会话都不会被污染。
+      let pending: Item[] = [...this.history, { role: 'user', content: question }];
+      const pendingUsage: SessionUsage = { ...this.sessionUsage };
+      let pendingCompactions = this.compactions;
+
+      const autoCompactThreshold = Math.floor(this.maxContextTokens * this.compactRatio);
+      if (estimateTokens(pending) >= autoCompactThreshold) {
+        const compacted = await compactHistory(pending, this.complete, {
+          keepRecentTurns: this.keepRecentTurns,
+        });
+        if (compacted.result.compacted) {
+          pending = compacted.history;
+          pendingCompactions += 1;
+          if (compacted.result.mode === 'llm') {
+            pendingUsage.requests += 1;
+            pendingUsage.totalLatencyMs += compacted.durationMs ?? 0;
+            if (compacted.usage) {
+              pendingUsage.inputTokens += compacted.usage.inputTokens;
+              pendingUsage.outputTokens += compacted.usage.outputTokens;
+              pendingUsage.totalTokens += compacted.usage.totalTokens;
+            }
           }
+          this.eventBus.publish('compaction', this.sessionId, 0, {
+            trigger: 'auto',
+            ...compacted.result,
+          });
         }
       }
+
+      for (let step = 0; step < MAX_STEPS; step++) {
+        currentStep = step + 1;
+        this.eventBus.publish('llm_request', this.sessionId, currentStep, {
+          protocol: this.protocol,
+          model: this.modelName,
+          messageCount: pending.length,
+        });
+
+        const startedAt = Date.now();
+        // await 等待本次模型调用完成；等待期间通过 emit 实时接收流式文字。
+        const reply = await this.complete(pending, emit);
+        const latencyMs = reply.durationMs ?? (Date.now() - startedAt);
+        pendingUsage.requests += 1;
+        pendingUsage.totalLatencyMs += latencyMs;
+        if (reply.usage) {
+          pendingUsage.inputTokens += reply.usage.inputTokens;
+          pendingUsage.outputTokens += reply.usage.outputTokens;
+          pendingUsage.totalTokens += reply.usage.totalTokens;
+        }
+        this.eventBus.publish('llm_response', this.sessionId, currentStep, {
+          protocol: this.protocol,
+          model: this.modelName,
+          durationMs: latencyMs,
+          toolCalls: reply.calls.length,
+          hasText: reply.text.length > 0,
+          usage: reply.usage,
+        });
+
+        pending.push(...reply.items);
+
+        if (reply.calls.length === 0) {
+          if (!reply.text.trim()) {
+            throw new Error('模型回复为空');
+          }
+          if (this.sessionStore) {
+            await this.sessionStore.save(
+              this.buildRecord(pending, pendingUsage, pendingCompactions),
+            );
+          }
+          this.history = pending;
+          this.sessionUsage = pendingUsage;
+          this.compactions = pendingCompactions;
+          this.eventBus.publish('turn_end', this.sessionId, currentStep, {
+            success: true,
+            steps: currentStep,
+            replyLength: reply.text.length,
+          });
+          return reply.text;
+        }
+        if (step === MAX_STEPS - 1) {
+          break;
+        }
+
+        const results = await this.runToolCalls(reply.calls, currentStep);
+        pending.push(...results);
+      }
+      throw new Error(`已达到 ${MAX_STEPS} 次模型调用上限`);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.eventBus.publish('turn_end', this.sessionId, currentStep, {
+        success: false,
+        steps: currentStep,
+        error: detail,
+      });
+      throw error;
     }
-
-    for (let step = 0; step < MAX_STEPS; step++) {
-      const startedAt = Date.now();
-      // await 等待本次模型调用完成；等待期间通过 emit 实时接收流式文字。
-      const reply = await this.complete(pending, emit);
-      const latencyMs = reply.durationMs ?? (Date.now() - startedAt);
-      pendingUsage.requests += 1;
-      pendingUsage.totalLatencyMs += latencyMs;
-      if (reply.usage) {
-        pendingUsage.inputTokens += reply.usage.inputTokens;
-        pendingUsage.outputTokens += reply.usage.outputTokens;
-        pendingUsage.totalTokens += reply.usage.totalTokens;
-      }
-
-      pending.push(...reply.items);
-
-      if (reply.calls.length === 0) {
-        if (!reply.text.trim()) {
-          throw new Error('模型回复为空');
-        }
-        if (this.sessionStore) {
-          await this.sessionStore.save(
-            this.buildRecord(pending, pendingUsage, pendingCompactions),
-          );
-        }
-        this.history = pending;
-        this.sessionUsage = pendingUsage;
-        this.compactions = pendingCompactions;
-        return reply.text;
-      }
-      if (step === MAX_STEPS - 1) {
-        break;
-      }
-
-      const results = await this.runToolCalls(reply.calls);
-      pending.push(...results);
-    }
-    throw new Error(`已达到 ${MAX_STEPS} 次模型调用上限`);
   }
 }
