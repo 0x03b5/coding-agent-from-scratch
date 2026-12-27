@@ -15,7 +15,10 @@ class SplashTest {
     @ParameterizedTest
     @ValueSource(strings = {"chat", "responses", "anthropic"})
     void realSession(String protocol) throws Exception {
-        var agent = new Agent(AgentContext.splash(protocol), DefaultTools.create(Path.of(".")));
+        AgentContext.LocalConfig config = AgentContext.resolveLocalConfig(null, null, System.getenv());
+        LlmClient client = AgentContext.localClient(
+                protocol, config, SdkSupport.DEFAULT_TIMEOUT, SdkSupport.DEFAULT_MAX_RETRIES);
+        var agent = new Agent(client, DefaultTools.create(Path.of(".")));
         var chunks = new ArrayList<String>();
         var first = agent.send("记住项目代号 MANGO-725。只回复：已记住项目代号。", chunks::add);
         assertEquals(answer(first), String.join("", chunks));

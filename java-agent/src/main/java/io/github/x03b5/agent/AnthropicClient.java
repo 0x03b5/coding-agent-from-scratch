@@ -1,56 +1,190 @@
 package io.github.x03b5.agent;
 
-import io.github.x03b5.agent.Message.AssistantMessage;
-import io.github.x03b5.agent.dto.AnthropicMessages.Event;
-import io.github.x03b5.agent.dto.AnthropicMessages.Request;
-import io.github.x03b5.agent.dto.AnthropicMessages.Response;
+import com.anthropic.client.okhttp.AnthropicOkHttpClient;
+import com.anthropic.core.JsonValue;
+import com.anthropic.core.http.StreamResponse;
+import com.anthropic.errors.AnthropicException;
+import com.anthropic.helpers.MessageAccumulator;
+import com.anthropic.models.messages.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.tools.AgentTool;
 import java.io.IOException;
 import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
-/** Anthropic Messages 使用独立的版本和认证请求头。 */
-public final class AnthropicClient extends HttpLlmClient<Request, Response> {
+/**
+ * 基于官方 {@code com.anthropic:anthropic-java} SDK 的 Messages API 客户端。
+ */
+public final class AnthropicClient implements LlmClient {
+    private static final long DEFAULT_MAX_TOKENS = 4096L;
+    private final com.anthropic.client.AnthropicClient client;
+    private final String model;
+
+    public AnthropicClient(URI baseUrl, String apiKey, String model) {
+        this(baseUrl, apiKey, model, SdkSupport.DEFAULT_TIMEOUT, SdkSupport.DEFAULT_MAX_RETRIES);
+    }
+
+    public AnthropicClient(URI baseUrl, String apiKey, String model, Duration timeout, int maxRetries) {
+        Objects.requireNonNull(baseUrl, "baseUrl 不能为空");
+        this.model = SdkSupport.requireModel(model);
+        this.client = AnthropicOkHttpClient.builder()
+                .baseUrl(normalizeBaseUrl(baseUrl))
+                .apiKey(SdkSupport.effectiveApiKey(apiKey))
+                .timeout(SdkSupport.validTimeout(timeout))
+                .maxRetries(SdkSupport.validMaxRetries(maxRetries))
+                .build();
+    }
+
+    @Override
+    public AssistantMessage chat(List<Message> messages, List<AgentTool> tools) throws IOException {
+        long start = System.nanoTime();
+        try {
+            com.anthropic.models.messages.Message response = client.messages().create(buildParams(messages, tools));
+            return toAssistantMessage(response, elapsedMs(start));
+        } catch (AnthropicException e) {
+            throw SdkSupport.translateAnthropicError(e);
+        }
+    }
+
+    @Override
+    public AssistantMessage stream(List<Message> messages, List<AgentTool> tools, Consumer<String> onText)
+            throws IOException {
+        long start = System.nanoTime();
+        var accumulator = MessageAccumulator.create();
+        try (StreamResponse<RawMessageStreamEvent> stream =
+                     client.messages().createStreaming(buildParams(messages, tools))) {
+            stream.stream().forEach(event -> {
+                accumulator.accumulate(event);
+                event.contentBlockDelta()
+                        .flatMap(delta -> delta.delta().text())
+                        .map(TextDelta::text)
+                        .filter(s -> !s.isEmpty())
+                        .ifPresent(onText);
+            });
+            return toAssistantMessage(accumulator.message(), elapsedMs(start));
+        } catch (AnthropicException e) {
+            throw SdkSupport.translateAnthropicError(e);
+        } catch (IllegalStateException e) {
+            throw new IOException("Anthropic 流式响应未正常结束：" + e.getMessage(), e);
+        }
+    }
+
+    private MessageCreateParams buildParams(List<Message> messages, List<AgentTool> tools) {
+        var params = MessageCreateParams.builder()
+                .model(model)
+                .maxTokens(DEFAULT_MAX_TOKENS);
+
+        List<String> systems = new ArrayList<>();
+        for (Message message : messages) {
+            switch (message) {
+                case SystemMessage(String text) -> systems.add(text);
+                case UserMessage(String text) -> params.addUserMessage(text);
+                case AssistantMessage(String text, List<ToolCall> calls, Replay replay, Usage _, long _) -> {
+                    if (replay instanceof AnthropicReplay(com.anthropic.models.messages.Message raw)) {
+                        params.addMessage(raw);
+                    } else {
+                        List<ContentBlockParam> blocks = new ArrayList<>();
+                        if (!text.isEmpty()) {
+                            blocks.add(ContentBlockParam.ofText(text));
+                        }
+                        for (ToolCall call : calls) {
+                            blocks.add(ContentBlockParam.ofToolUse(ToolUseBlockParam.builder()
+                                    .id(call.id())
+                                    .name(call.name())
+                                    .input(JsonValue.fromJsonNode(call.input()))
+                                    .build()));
+                        }
+                        params.addAssistantMessageOfContentBlockParams(blocks);
+                    }
+                }
+                case ToolResults(List<ToolResult> results) -> {
+                    List<ContentBlockParam> blocks = new ArrayList<>();
+                    for (ToolResult result : results) {
+                        blocks.add(ContentBlockParam.ofToolResult(ToolResultBlockParam.builder()
+                                .toolUseId(result.toolUseId())
+                                .content(result.content())
+                                .isError(result.error())
+                                .build()));
+                    }
+                    params.addUserMessageOfContentBlockParams(blocks);
+                }
+            }
+        }
+        if (!systems.isEmpty()) {
+            params.system(String.join("\n", systems));
+        }
+
+        for (AgentTool tool : tools) {
+            params.addTool(toAnthropicTool(tool));
+        }
+        return params.build();
+    }
+
+    private static Tool toAnthropicTool(AgentTool tool) {
+        var schema = tool.inputSchema();
+        var propsBuilder = Tool.InputSchema.Properties.builder();
+        for (var entry : schema.properties().entrySet()) {
+            JsonNode propNode = SdkSupport.JSON.valueToTree(entry.getValue());
+            propsBuilder.putAdditionalProperty(entry.getKey(), JsonValue.fromJsonNode(propNode));
+        }
+        var inputSchema = Tool.InputSchema.builder()
+                .properties(propsBuilder.build())
+                .required(schema.required())
+                .putAdditionalProperty("additionalProperties", JsonValue.from(schema.additionalProperties()))
+                .build();
+        return Tool.builder()
+                .name(tool.name())
+                .description(tool.description())
+                .inputSchema(inputSchema)
+                .build();
+    }
+
+    private static AssistantMessage toAssistantMessage(
+            com.anthropic.models.messages.Message response, long durationMs) throws IOException {
+        if (response.stopReason().isPresent() && StopReason.MAX_TOKENS.equals(response.stopReason().get())) {
+            throw new IOException("Anthropic 回复因 max_tokens 被截断");
+        }
+        var text = new StringBuilder();
+        List<ToolCall> calls = new ArrayList<>();
+        for (ContentBlock block : response.content()) {
+            if (block.isText()) {
+                text.append(block.asText().text());
+            } else if (block.isToolUse()) {
+                ToolUseBlock use = block.asToolUse();
+                JsonNode input = use._input().convert(JsonNode.class);
+                if (input == null || input.isNull()) {
+                    input = SdkSupport.JSON.createObjectNode();
+                }
+                calls.add(ToolCall.from(use.id(), use.name(), input));
+            }
+        }
+        com.anthropic.models.messages.Usage u = response.usage();
+        Usage usage = u == null ? Usage.ZERO : Usage.of(u.inputTokens(), u.outputTokens());
+        return new AssistantMessage(text.toString(), calls, new AnthropicReplay(response), usage, durationMs);
+    }
+
     /**
-     * 使用默认重试策略（最多重试 5 次）创建客户端。
-     * @param endpoint 完整请求地址
-     * @param apiKey 访问凭据，本地免认证服务可传 null
-     * @param model 模型名称
+     * Anthropic Java SDK 会在 baseUrl 之后自动拼接 /v1/messages，因此这里兼容传入完整地址或仅基地址。
      */
-    public AnthropicClient(URI endpoint, String apiKey, String model) {
-        this(endpoint, apiKey, model, RetryPolicy.DEFAULT);
+    static String normalizeBaseUrl(URI uri) {
+        String text = uri.toString().replaceFirst("/+$", "");
+        if (text.endsWith("/v1/messages")) {
+            text = text.substring(0, text.length() - "/v1/messages".length()).replaceFirst("/+$", "");
+        } else if (text.endsWith("/v1")) {
+            text = text.substring(0, text.length() - "/v1".length()).replaceFirst("/+$", "");
+        }
+        return text;
     }
 
-    /**
-     * 使用自定义重试策略创建客户端。
-     * @param endpoint 完整请求地址
-     * @param apiKey 访问凭据，本地免认证服务可传 null
-     * @param model 模型名称
-     * @param retryPolicy HTTP 请求重试策略
-     */
-    public AnthropicClient(URI endpoint, String apiKey, String model, RetryPolicy retryPolicy) {
-        super(endpoint, apiKey, model, Response.class, retryPolicy);
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000;
     }
 
-    @Override
-    void headers(okhttp3.Request.Builder request, String key) {
-        request.header("anthropic-version", "2023-06-01");
-        if (key != null && !key.isBlank()) request.header("x-api-key", key);
-    }
-
-    @Override
-    Request buildRequest(List<Message> messages, List<AgentTool> tools, boolean stream) {
-        return Request.from(model, messages, tools, stream);
-    }
-
-    @Override
-    AssistantMessage readReply(Response response) throws IOException {
-        return response.toAssistantMessage();
-    }
-
-    @Override
-    AssistantMessage readStream(SseReader events, Consumer<String> onText) throws IOException {
-        return events.read(Event.class, new AnthropicStreamAccumulator(onText));
+    private record AnthropicReplay(com.anthropic.models.messages.Message raw) implements Replay {
     }
 }

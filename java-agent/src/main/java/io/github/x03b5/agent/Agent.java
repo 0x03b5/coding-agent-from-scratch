@@ -16,13 +16,18 @@ public class Agent {
             请优先阅读相关文件再修改；若某次工具调用被用户拒绝，请尊重用户的决定并调整方案或说明情况。""");
     private final AgentLoop loop;
     private List<Message> history = List.of(SYSTEM);
+    private SessionUsage sessionUsage = SessionUsage.ZERO;
 
     public Agent(LlmClient client, List<AgentTool> tools) {
-        this(client, tools, ToolApprover.DENY_ALL);
+        this(client, tools, ToolApprover.DENY_ALL, AuditLogger.NOOP);
     }
 
     public Agent(LlmClient client, List<AgentTool> tools, ToolApprover approver) {
-        this.loop = new AgentLoop(client, tools, approver);
+        this(client, tools, approver, AuditLogger.NOOP);
+    }
+
+    public Agent(LlmClient client, List<AgentTool> tools, ToolApprover approver, AuditLogger auditLogger) {
+        this.loop = new AgentLoop(client, tools, approver, auditLogger);
     }
 
     public List<Message> send(String input) throws IOException, InterruptedException {
@@ -37,13 +42,19 @@ public class Agent {
         // 整轮成功才提交，避免中断后下一次请求带上孤立的工具调用或半截回答。
         List<Message> pending = new ArrayList<>(history);
         pending.add(new Message.UserMessage(input));
-        loop.run(pending, onText);
+        SessionUsage updatedUsage = loop.run(pending, onText, sessionUsage);
         history = List.copyOf(pending);
+        sessionUsage = updatedUsage;
         return history;
+    }
+
+    public SessionUsage usage() {
+        return sessionUsage;
     }
 
     public void reset() {
         history = List.of(SYSTEM);
+        sessionUsage = SessionUsage.ZERO;
         loop.clearSessionApprovals();
     }
 }

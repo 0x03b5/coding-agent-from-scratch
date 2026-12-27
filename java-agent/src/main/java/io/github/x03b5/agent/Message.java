@@ -22,28 +22,36 @@ public sealed interface Message {
     record UserMessage(String message) implements Message {
     }
 
-    /** 由各协议 DTO 私有实现。内部消息只保存回放信息，不依赖具体协议类型。 */
+    /** 由各协议客户端私有实现。内部消息只保存回放信息，不依赖具体协议类型。 */
     interface Replay {
     }
 
     // replay 保存供应商要求下一轮原样带回的字段，不作为可见文本打印。
-    record AssistantMessage(String message, List<ToolCall> toolCalls, Replay replay) implements Message {
+    record AssistantMessage(String message, List<ToolCall> toolCalls, Replay replay, Usage usage, long durationMs)
+            implements Message {
+        public AssistantMessage {
+            message = message == null ? "" : message;
+            toolCalls = List.copyOf(toolCalls);
+            usage = usage == null ? Usage.ZERO : usage;
+            durationMs = Math.max(0, durationMs);
+        }
+
+        public AssistantMessage(String message) {
+            this(message, List.of(), null, Usage.ZERO, 0);
+        }
+
         public AssistantMessage(String message, List<ToolCall> toolCalls) {
-            this(message, toolCalls, null);
+            this(message, toolCalls, null, Usage.ZERO, 0);
+        }
+
+        public AssistantMessage(String message, List<ToolCall> toolCalls, Replay replay) {
+            this(message, toolCalls, replay, Usage.ZERO, 0);
         }
 
         @NotNull
         @Override
         public String toString() {
             return "AssistantMessage[message=" + message + ", toolCalls=" + toolCalls + "]";
-        }
-
-        public AssistantMessage {
-            toolCalls = List.copyOf(toolCalls);
-        }
-
-        public AssistantMessage(String message) {
-            this(message, List.of());
         }
     }
 
@@ -53,7 +61,7 @@ public sealed interface Message {
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
         /**
-         * 解析采用字符串编码的函数参数；流式调用须先按调用编号拼接完整。
+         * 解析采用字符串编码的函数参数。
          * @param id 关联工具执行结果的调用 ID
          * @param name 工具名
          * @param arguments 以字符串传输的 JSON 对象
