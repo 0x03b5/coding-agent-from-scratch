@@ -1,25 +1,33 @@
 package io.github.x03b5.agent;
 
+import io.github.x03b5.agent.events.AgentEvent;
+import io.github.x03b5.agent.events.EventBus;
+import io.github.x03b5.agent.hooks.HookRegistry;
+import io.github.x03b5.agent.plugins.AgentPlugin;
+import io.github.x03b5.agent.plugins.PluginManager;
 import io.github.x03b5.agent.tools.AgentTool;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 
-// 一个 Agent 实例对应一个串行、内存中的对话，可选绑定 SessionStore 与 ContextCompactor。
+// 一个 Agent 实例对应一个串行、内存中的对话，可选绑定 SessionStore、ContextCompactor 与 PluginManager/EventBus/HookRegistry。
 public class Agent {
     private static final Message SYSTEM = new Message.SystemMessage("""
             你是一个编程助手，可以使用工作目录内的文件与 Shell 工具完成任务：
             - 只读工具（runtime_version、list_files、read_file）会自动执行；
             - 写入与命令工具（write_file、edit_file、shell）需要用户审批后才会执行；
             - 所有文件操作均限制在当前工作目录内，禁止访问目录外路径。
-            请优先阅读相关文件再修改；若某次工具调用被用户拒绝，请尊重用户的决定并调整方案或说明情况。""");
+            请优先阅读相关文件再修改；若某次工具调用被用户拒绝或被安全策略拦截，请尊重该结果并调整方案或说明情况。""");
 
     private final LlmClient client;
+    private final PluginManager pluginManager;
     private final AgentLoop loop;
     private final ContextCompactor compactor;
     private final SessionStore sessionStore;
@@ -63,8 +71,22 @@ public class Agent {
             String sessionId,
             String protocol,
             String model) {
+        this(client, new PluginManager(tools), approver, auditLogger, compactor, sessionStore, sessionId, protocol, model);
+    }
+
+    public Agent(
+            LlmClient client,
+            PluginManager pluginManager,
+            ToolApprover approver,
+            AuditLogger auditLogger,
+            ContextCompactor compactor,
+            SessionStore sessionStore,
+            String sessionId,
+            String protocol,
+            String model) {
         this.client = Objects.requireNonNull(client, "client 不能为空");
-        this.loop = new AgentLoop(client, tools, approver, auditLogger);
+        this.pluginManager = pluginManager == null ? new PluginManager(List.of()) : pluginManager;
+        this.loop = new AgentLoop(client, this.pluginManager, approver, auditLogger);
         this.compactor = compactor == null ? new ContextCompactor() : compactor;
         this.sessionStore = sessionStore;
         this.sessionId = (sessionId == null || sessionId.isBlank())
@@ -73,6 +95,22 @@ public class Agent {
         this.protocol = (protocol == null || protocol.isBlank()) ? "unknown" : protocol;
         this.model = (model == null || model.isBlank()) ? "unknown" : model;
         this.createdAt = Instant.now().toString();
+    }
+
+    public void registerPlugin(AgentPlugin plugin) {
+        pluginManager.register(plugin);
+    }
+
+    public EventBus eventBus() {
+        return pluginManager.eventBus();
+    }
+
+    public HookRegistry hookRegistry() {
+        return pluginManager.hookRegistry();
+    }
+
+    public PluginManager pluginManager() {
+        return pluginManager;
     }
 
     public List<Message> send(String input) throws IOException, InterruptedException {
@@ -90,26 +128,48 @@ public class Agent {
         SessionUsage pendingUsage = sessionUsage;
         int pendingCompactions = compactions;
 
-        if (compactor.shouldAutoCompact(pending)) {
-            ContextCompactor.CompactionOutcome outcome = compactor.compact(pending, client);
-            if (outcome.result().compacted()) {
-                pending = new ArrayList<>(outcome.messages());
-                pendingCompactions++;
-                if (outcome.summaryUsage() != null) {
-                    pendingUsage = pendingUsage.record(outcome.summaryUsage(), outcome.summaryDurationMs());
+        EventBus eventBus = pluginManager.eventBus();
+        Map<String, Object> startData = new LinkedHashMap<>();
+        startData.put("inputLength", input.length());
+        startData.put("messageCount", pending.size());
+        eventBus.emit(AgentEvent.of(AgentEvent.TURN_START, sessionId, 0, startData));
+
+        try {
+            if (compactor.shouldAutoCompact(pending)) {
+                ContextCompactor.CompactionOutcome outcome = compactor.compact(pending, client);
+                if (outcome.result().compacted()) {
+                    pending = new ArrayList<>(outcome.messages());
+                    pendingCompactions++;
+                    if (outcome.summaryUsage() != null) {
+                        pendingUsage = pendingUsage.record(outcome.summaryUsage(), outcome.summaryDurationMs());
+                    }
+                    emitCompaction(eventBus, "auto", outcome.result());
                 }
             }
-        }
 
-        SessionUsage updatedUsage = loop.run(pending, onText, pendingUsage);
-        List<Message> committedHistory = List.copyOf(pending);
-        if (sessionStore != null) {
-            sessionStore.save(buildRecord(committedHistory, updatedUsage, pendingCompactions));
+            SessionUsage updatedUsage = loop.run(pending, onText, pendingUsage, sessionId);
+            List<Message> committedHistory = List.copyOf(pending);
+            if (sessionStore != null) {
+                sessionStore.save(buildRecord(committedHistory, updatedUsage, pendingCompactions));
+            }
+            history = committedHistory;
+            sessionUsage = updatedUsage;
+            compactions = pendingCompactions;
+
+            Map<String, Object> endData = new LinkedHashMap<>();
+            endData.put("error", false);
+            endData.put("messageCount", committedHistory.size());
+            endData.put("totalTokens", updatedUsage.totalTokens());
+            endData.put("compactions", pendingCompactions);
+            eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
+            return history;
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            Map<String, Object> endData = new LinkedHashMap<>();
+            endData.put("error", true);
+            endData.put("errorMessage", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
+            throw e;
         }
-        history = committedHistory;
-        sessionUsage = updatedUsage;
-        compactions = pendingCompactions;
-        return history;
     }
 
     public CompactionResult compact() throws IOException, InterruptedException {
@@ -128,6 +188,7 @@ public class Agent {
         history = nextHistory;
         sessionUsage = nextUsage;
         compactions = nextCompactions;
+        emitCompaction(pluginManager.eventBus(), "manual", outcome.result());
         return outcome.result();
     }
 
@@ -193,6 +254,16 @@ public class Agent {
         compactions = 0;
         createdAt = Instant.now().toString();
         loop.clearSessionApprovals();
+    }
+
+    private void emitCompaction(EventBus eventBus, String trigger, CompactionResult result) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("trigger", trigger);
+        data.put("beforeMessages", result.beforeMessages());
+        data.put("afterMessages", result.afterMessages());
+        data.put("beforeTokens", result.beforeTokens());
+        data.put("afterTokens", result.afterTokens());
+        eventBus.emit(AgentEvent.of(AgentEvent.COMPACTION, sessionId, 0, data));
     }
 
     private SessionRecord buildRecord(List<Message> messages, SessionUsage usage, int compactionCount) {

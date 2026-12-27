@@ -2,6 +2,14 @@ package io.github.x03b5.agent;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.github.x03b5.agent.Message.*;
+import io.github.x03b5.agent.events.AgentEvent;
+import io.github.x03b5.agent.events.EventBus;
+import io.github.x03b5.agent.hooks.HookRegistry;
+import io.github.x03b5.agent.hooks.ShellHookLoader;
+import io.github.x03b5.agent.plugins.ConsoleTracerPlugin;
+import io.github.x03b5.agent.plugins.PluginManager;
+import io.github.x03b5.agent.plugins.SafetyGuardPlugin;
+import io.github.x03b5.agent.plugins.SecretRedactorPlugin;
 import io.github.x03b5.agent.tools.AgentTool;
 import io.github.x03b5.agent.tools.DefaultTools;
 import io.github.x03b5.agent.tools.Workspace;
@@ -46,6 +54,9 @@ public class AgentContext {
             Path sessionDir,
             boolean resume,
             int maxContextTokens,
+            Path hooksPath,
+            boolean traceEvents,
+            boolean noDefaultPlugins,
             List<String> positional) {
     }
 
@@ -60,7 +71,23 @@ public class AgentContext {
         String protocol = options.local() ? (positional.isEmpty() ? "chat" : positional.removeFirst())
                 : System.getenv().getOrDefault("AGENT_PROTOCOL", "anthropic");
         Workspace workspace = new Workspace(options.workspacePath());
-        List<AgentTool> tools = DefaultTools.create(workspace);
+        List<AgentTool> baseTools = DefaultTools.create(workspace);
+        var eventBus = new EventBus();
+        var hookRegistry = new HookRegistry();
+        var pluginManager = new PluginManager(baseTools, eventBus, hookRegistry);
+
+        if (!options.noDefaultPlugins()) {
+            pluginManager.register(new SafetyGuardPlugin());
+            pluginManager.register(new SecretRedactorPlugin());
+        }
+        if (options.traceEvents()) {
+            pluginManager.register(new ConsoleTracerPlugin());
+        }
+
+        Optional<ShellHookLoader.LoadResult> shellHooksLoaded = options.hooksPath() != null
+                ? Optional.of(ShellHookLoader.load(options.hooksPath(), workspace.root(), hookRegistry))
+                : ShellHookLoader.loadDefaultIfPresent(workspace.root(), hookRegistry);
+
         ToolApprover approver = options.autoApprove() ? ToolApprover.ALLOW_ALL : interactiveApprover();
         AuditLogger auditLogger = options.auditLogPath() == null
                 ? AuditLogger.NOOP
@@ -97,7 +124,7 @@ public class AgentContext {
                 : SessionStore.generateSessionId();
 
         var agent = new Agent(
-                client, tools, approver, auditLogger, compactor, sessionStore, initialSessionId, protocol, resolvedModel);
+                client, pluginManager, approver, auditLogger, compactor, sessionStore, initialSessionId, protocol, resolvedModel);
 
         boolean resumed = false;
         if (sessionStore != null) {
@@ -124,15 +151,20 @@ public class AgentContext {
         IO.println("会话配置：id=" + agent.sessionId()
                 + ", dir=" + sessionStore.directory()
                 + ", maxContext=" + options.maxContextTokens());
+        IO.println("扩展配置：plugins=" + pluginManager.plugins().size()
+                + ", beforeHooks=" + hookRegistry.beforeToolHookCount()
+                + ", afterHooks=" + hookRegistry.afterToolHookCount()
+                + ", listeners=" + eventBus.listenerCount()
+                + shellHooksLoaded.map(r -> ", shellHooks=" + r.source() + "(" + r.totalCount() + ")").orElse(""));
         if (resumed) {
             IO.println("已恢复历史会话：" + agent.contextStats().format() + " | " + agent.usage().format());
         }
         IO.println("SDK 配置：timeout=" + options.timeout().toSeconds() + "s, maxRetries=" + options.maxRetries()
                 + (options.auditLogPath() == null ? "" : ", auditLog=" + options.auditLogPath().toAbsolutePath().normalize()));
         if (options.autoApprove()) {
-            IO.println("注意：已启用 --auto-approve，写入与 Shell 工具将自动放行。");
+            IO.println("注意：已启用 --auto-approve，写入与 Shell 工具将自动放行（safety-guard 插件仍会拦截高危操作）。");
         }
-        IO.println("多轮对话（" + protocol + "），命令：/usage /compact /sessions /save /load <id> /reset /exit");
+        IO.println("多轮对话（" + protocol + "），命令：/usage /compact /sessions /save /load <id> /plugins /events /reset /exit");
         while (true) {
             String input = IO.readln("你> ");
             if (input == null || input.equals("/exit")) return;
@@ -141,6 +173,35 @@ public class AgentContext {
                 IO.println("当前会话：" + agent.sessionId());
                 IO.println(agent.usage().format());
                 IO.println(agent.contextStats().format());
+                continue;
+            }
+            if (input.equals("/plugins")) {
+                IO.println(pluginManager.formatSummary());
+                shellHooksLoaded.ifPresent(r -> IO.println(
+                        "外部 Shell Hook：" + r.source() + "（before_tool=" + r.beforeCount()
+                                + ", after_tool=" + r.afterCount() + "）"));
+                continue;
+            }
+            if (input.equals("/events") || input.startsWith("/events ")) {
+                int limit = EventBus.DEFAULT_BUFFER_SIZE;
+                String arg = input.length() > 7 ? input.substring(7).trim() : "";
+                if (!arg.isEmpty()) {
+                    try {
+                        limit = parsePositiveInt(arg, "/events");
+                    } catch (IllegalArgumentException e) {
+                        IO.println("用法：/events [条数]");
+                        continue;
+                    }
+                }
+                List<AgentEvent> events = agent.eventBus().recentEvents(limit);
+                if (events.isEmpty()) {
+                    IO.println("暂无已记录的生命周期事件。");
+                } else {
+                    IO.println("最近生命周期事件（" + events.size() + " 条）：");
+                    for (AgentEvent event : events) {
+                        IO.println("  " + event.format());
+                    }
+                }
                 continue;
             }
             if (input.equals("/compact")) {
@@ -235,6 +296,9 @@ public class AgentContext {
         Path sessionDir = null;
         boolean resume = false;
         int maxContextTokens = ContextCompactor.DEFAULT_MAX_CONTEXT_TOKENS;
+        Path hooksPath = null;
+        boolean traceEvents = false;
+        boolean noDefaultPlugins = false;
         var positional = new ArrayList<String>();
 
         for (int i = 0; i < args.length; i++) {
@@ -245,6 +309,8 @@ public class AgentContext {
                 case "--interactive" -> interactive = true;
                 case "--auto-approve" -> autoApprove = true;
                 case "--resume" -> resume = true;
+                case "--trace-events" -> traceEvents = true;
+                case "--no-default-plugins" -> noDefaultPlugins = true;
                 case "--workspace" -> workspacePath = Path.of(requireFlagValue(args, ++i, "--workspace"));
                 case "--audit-log" -> auditLogPath = Path.of(requireFlagValue(args, ++i, "--audit-log"));
                 case "--timeout" -> timeout = parseTimeoutSeconds(requireFlagValue(args, ++i, "--timeout"));
@@ -255,6 +321,7 @@ public class AgentContext {
                 case "--session-dir" -> sessionDir = Path.of(requireFlagValue(args, ++i, "--session-dir"));
                 case "--max-context-tokens" -> maxContextTokens = parsePositiveInt(
                         requireFlagValue(args, ++i, "--max-context-tokens"), "--max-context-tokens");
+                case "--hooks" -> hooksPath = Path.of(requireFlagValue(args, ++i, "--hooks"));
                 default -> {
                     if (arg.startsWith("--workspace=")) {
                         workspacePath = Path.of(requireInlineValue(arg, "--workspace="));
@@ -275,6 +342,8 @@ public class AgentContext {
                     } else if (arg.startsWith("--max-context-tokens=")) {
                         maxContextTokens = parsePositiveInt(
                                 requireInlineValue(arg, "--max-context-tokens="), "--max-context-tokens");
+                    } else if (arg.startsWith("--hooks=")) {
+                        hooksPath = Path.of(requireInlineValue(arg, "--hooks="));
                     } else {
                         positional.add(arg);
                     }
@@ -296,6 +365,9 @@ public class AgentContext {
                 sessionDir,
                 resume,
                 maxContextTokens,
+                hooksPath,
+                traceEvents,
+                noDefaultPlugins,
                 List.copyOf(positional));
     }
 
@@ -465,24 +537,30 @@ public class AgentContext {
     }
 
     /**
-     * 离线演示（stage-4-session-context）：在临时目录内完整演练
-     * 多轮工具调用与审批 → 会话持久化落盘 → 新建 Agent 跨实例恢复 → 上下文压缩 → Token 预算与 JSONL 审计。
+     * 离线演示（stage-5-events-hooks）：在临时目录内完整演练
+     * 插件与事件总线（safety-guard + secret-redactor）→ read_file 自动脱敏密钥 →
+     * safety-guard 拦截 rm -rf / → 权限审批与写入 → 会话落盘/跨实例恢复 → 上下文压缩 → /plugins 与事件时间线。
      */
     private static void runOfflineDemo() throws IOException, InterruptedException {
-        Path tempDir = Files.createTempDirectory("java-agent-stage-4-demo-");
+        Path tempDir = Files.createTempDirectory("java-agent-stage-5-demo-");
         try {
             Files.writeString(tempDir.resolve("README.txt"),
-                    "Hello from stage-4-session-context demo!\nWorkspace sandbox + session persistence + compaction.\n",
+                    "Hello from stage-5-events-hooks demo!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n",
                     StandardCharsets.UTF_8);
             Path auditFile = tempDir.resolve("audit.jsonl");
             Path sessionDir = tempDir.resolve(".agent/sessions");
             Workspace workspace = new Workspace(tempDir);
-            List<AgentTool> tools = DefaultTools.create(workspace);
             var auditLogger = new JsonlAuditLogger(auditFile);
             var sessionStore = new SessionStore(sessionDir);
             var compactor = new ContextCompactor(4096, ContextCompactor.DEFAULT_THRESHOLD_RATIO, 2);
 
-            IO.println("离线演示（stage-4-session-context）：模型回复为脚本模拟，工具、审批、会话落盘/恢复、压缩与审计均为真实执行，无需 API Key。");
+            var eventBus = new EventBus();
+            var hookRegistry = new HookRegistry();
+            var pluginManager = new PluginManager(DefaultTools.create(workspace), eventBus, hookRegistry);
+            pluginManager.register(new SafetyGuardPlugin());
+            pluginManager.register(new SecretRedactorPlugin());
+
+            IO.println("离线演示（stage-5-events-hooks）：模型回复为脚本模拟，事件总线、插件、Hook、审批、会话落盘/恢复、压缩与审计均为真实执行，无需 API Key。");
             IO.println("临时工作目录：" + workspace.root());
 
             ToolApprover demoApprover = request -> {
@@ -495,43 +573,71 @@ public class AgentContext {
                 return decision;
             };
 
-            // 1. 第一个 Agent 实例执行 3 轮对话（含工具调用、审批通过/拒绝），每轮自动落盘
+            // 1. 首个 Agent 执行 3 轮对话：演示 secret-redactor 脱敏、safety-guard 拦截 rm -rf /、审批写入与拒绝
             var agent1 = new Agent(
-                    AgentContext::demoReply, tools, demoApprover, auditLogger,
+                    AgentContext::demoReply, pluginManager, demoApprover, auditLogger,
                     compactor, sessionStore, "demo-session", "demo", "offline-mock");
-            agent1.send("检查当前工作目录，创建 notes.txt，并尝试修改 README.txt。");
-            agent1.send("总结一下当前工作目录中的关键文件。");
+            agent1.send("检查当前工作目录，读取 README.txt，尝试危险命令 rm -rf /，再创建 notes.txt 并尝试修改 README.txt。");
+            agent1.send("总结一下当前工作目录中的关键文件与安全防护效果。");
             agent1.send("接下来还需要注意哪些风险控制？");
 
-            IO.println("\n[阶段 A] 首个 Agent 执行完成并已自动持久化会话：");
+            IO.println("\n[阶段 A] Hook 脱敏与拦截效果验证：");
+            agent1.history().stream()
+                    .filter(m -> m instanceof ToolResults)
+                    .map(m -> (ToolResults) m)
+                    .flatMap(tr -> tr.results().stream())
+                    .forEach(r -> {
+                        if (r.toolUseId().equals("demo-2")) {
+                            IO.println("  read_file 脱敏后回填给模型的内容：" + r.content().replace("\n", " | "));
+                        } else if (r.toolUseId().equals("demo-3")) {
+                            IO.println("  safety-guard 拦截结果（未进入审批）：" + r.content());
+                        }
+                    });
+
+            IO.println("\n[阶段 B] 首个 Agent 已自动持久化会话：");
             for (SessionSummary s : sessionStore.list()) {
                 IO.println("  会话文件：" + s.sessionId() + ".json | 消息=" + s.messageCount()
                         + " | 累计Token=" + s.totalTokens() + " | 压缩次数=" + s.compactions());
             }
 
-            // 2. 创建全新的 Agent 实例并从磁盘恢复会话
+            // 2. 创建全新的 Agent 实例并从磁盘恢复会话（共享同一 EventBus 以记录完整事件时间线）
+            var pluginManager2 = new PluginManager(DefaultTools.create(workspace), eventBus, new HookRegistry());
+            pluginManager2.register(new SafetyGuardPlugin());
+            pluginManager2.register(new SecretRedactorPlugin());
             var agent2 = new Agent(
-                    AgentContext::demoReply, tools, demoApprover, auditLogger,
+                    AgentContext::demoReply, pluginManager2, demoApprover, auditLogger,
                     compactor, sessionStore, "placeholder", "demo", "offline-mock");
             boolean loaded = agent2.loadSession("demo-session");
-            IO.println("\n[阶段 B] 全新 Agent 跨实例恢复会话：" + (loaded ? "成功" : "失败")
+            IO.println("\n[阶段 C] 全新 Agent 跨实例恢复会话：" + (loaded ? "成功" : "失败")
                     + "（sessionId=" + agent2.sessionId() + "）");
             IO.println("  恢复后 " + agent2.contextStats().format());
 
-            // 3. 触发手动上下文压缩：将较早轮次（含多步工具调用）压缩为摘要，保留最近 2 轮原文
+            // 3. 触发手动上下文压缩
             CompactionResult compacted = agent2.compact();
-            IO.println("\n[阶段 C] 执行 /compact 上下文压缩：");
+            IO.println("\n[阶段 D] 执行 /compact 上下文压缩：");
             IO.println(String.format("  结果：compacted=%s | 消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
                     compacted.compacted(), compacted.beforeMessages(), compacted.afterMessages(),
                     compacted.beforeTokens(), compacted.afterTokens()));
             IO.println("  压缩摘要：" + compacted.summary());
 
-            IO.println("\n[阶段 D] 最终观测指标与审计日志：");
+            // 4. 打印 /plugins 摘要与 EventBus 事件时间线
+            IO.println("\n[阶段 E] /plugins 状态摘要：");
+            for (String line : pluginManager.formatSummary().split("\n")) {
+                IO.println("  " + line);
+            }
+
+            List<AgentEvent> recordedEvents = eventBus.recentEvents(50);
+            IO.println("\n[阶段 F] /events 生命周期事件时间线（共 " + recordedEvents.size() + " 条）：");
+            for (AgentEvent event : recordedEvents) {
+                IO.println("  " + event.format());
+            }
+
+            IO.println("\n[阶段 G] 最终观测指标与 JSONL 审计日志：");
             IO.println("  " + agent2.usage().format());
             IO.println("  " + agent2.contextStats().format());
             IO.println("  JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
             Files.readAllLines(auditFile).forEach(line -> IO.println("    " + line));
-            IO.println("  验证 README.txt 未被修改：" + Files.readString(workspace.root().resolve("README.txt")).trim());
+            IO.println("  验证 README.txt 未被修改：" + Files.readString(workspace.root().resolve("README.txt")).replace("\n", " | "));
             IO.println("  验证 notes.txt 已写入：" + Files.readString(workspace.root().resolve("notes.txt")).trim());
         } finally {
             deleteRecursively(tempDir);
@@ -542,24 +648,27 @@ public class AgentContext {
         // ContextCompactor 摘要请求不传工具
         if (tools.isEmpty()) {
             return new AssistantMessage(
-                    "已检查工作目录并读取 README.txt；已获批创建 notes.txt；尝试修改 README.txt 时被用户拒绝，原文件保持未变。",
+                    "已读取 README.txt（密钥已脱敏为 [REDACTED]）；safety-guard 在审批前拦截了 rm -rf /；已获批创建 notes.txt；尝试修改 README.txt 被用户拒绝。",
                     List.of(), null, Usage.of(95, 42), 14);
         }
         long userTurns = messages.stream().filter(m -> m instanceof UserMessage).count();
         if (userTurns == 1) {
             long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
             return switch ((int) toolTurns) {
-                case 0 -> new AssistantMessage("先查看目录并读取 README.txt（只读工具自动执行）。", List.of(
+                case 0 -> new AssistantMessage("先查看目录并读取 README.txt（只读工具自动执行，输出将由 secret-redactor 脱敏）。", List.of(
                         new ToolCall("demo-1", "list_files", JsonNodeFactory.instance.objectNode()),
                         new ToolCall("demo-2", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt"))
                 ), null, Usage.of(120, 35), 18);
-                case 1 -> new AssistantMessage("接下来写入 notes.txt（需要审批）。", List.of(
-                        new ToolCall("demo-3", "write_file", JsonNodeFactory.instance.objectNode()
+                case 1 -> new AssistantMessage("测试触发高危命令 rm -rf /（将被 safety-guard Hook 直接拦截）。", List.of(
+                        new ToolCall("demo-3", "shell", JsonNodeFactory.instance.objectNode().put("command", "rm -rf /"))
+                ), null, Usage.of(155, 30), 15);
+                case 2 -> new AssistantMessage("接下来写入 notes.txt（需要审批）。", List.of(
+                        new ToolCall("demo-4", "write_file", JsonNodeFactory.instance.objectNode()
                                 .put("path", "notes.txt")
-                                .put("content", "stage-4 demo note\n"))
-                ), null, Usage.of(180, 42), 21);
-                case 2 -> new AssistantMessage("现在尝试修改 README.txt（演示用户拒绝审批）。", List.of(
-                        new ToolCall("demo-4", "edit_file", JsonNodeFactory.instance.objectNode()
+                                .put("content", "stage-5 demo note\n"))
+                ), null, Usage.of(185, 42), 21);
+                case 3 -> new AssistantMessage("现在尝试修改 README.txt（演示用户拒绝审批）。", List.of(
+                        new ToolCall("demo-5", "edit_file", JsonNodeFactory.instance.objectNode()
                                 .put("path", "README.txt")
                                 .put("old_text", "Hello")
                                 .put("new_text", "Hi"))
@@ -567,19 +676,19 @@ public class AgentContext {
                 default -> {
                     ToolResults last = (ToolResults) messages.getLast();
                     String deniedReason = last.results().getFirst().content();
-                    yield new AssistantMessage("第一轮完成：已自动执行 list_files/read_file，已获批创建 notes.txt；"
-                            + "由于「" + deniedReason + "」，已保留 README.txt 原样不变。",
+                    yield new AssistantMessage("第一轮完成：read_file 中的密钥已脱敏为 [REDACTED]，rm -rf / 已被 safety-guard 拦截，"
+                            + "notes.txt 已获批写入；由于「" + deniedReason + "」，README.txt 保持原样不变。",
                             List.of(), null, Usage.of(260, 64), 24);
                 }
             };
         }
         if (userTurns == 2) {
             return new AssistantMessage(
-                    "目录内现有 README.txt（未改动）与新创建的 notes.txt（已记录 stage-4 演示笔记）。",
+                    "目录内现有 README.txt（密钥未泄露给模型且未改动）与 notes.txt（stage-5 演示笔记），safety-guard 与 secret-redactor 均已生效。",
                     List.of(), null, Usage.of(210, 48), 16);
         }
         return new AssistantMessage(
-                "后续仍需保持写入与 Shell 命令审批，并在切换会话时清空临时工具授权。",
+                "后续仍需保持 safety-guard/secret-redactor 与审批策略联动，并可通过 .agent/hooks.json 接入团队自定义规则。",
                 List.of(), null, Usage.of(240, 52), 17);
     }
 
