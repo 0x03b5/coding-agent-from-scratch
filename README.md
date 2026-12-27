@@ -2,7 +2,7 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`main`（与最新阶段 `stage-4-session-context` 同步：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
+**当前分支：`stage-5-events-hooks` / `main`（第五阶段：事件总线、插件机制与 Hook 拦截管线）**
 
 ## 分支学习路径（由浅入深）
 
@@ -11,26 +11,27 @@
 1. **`stage-1-basic-loop`**（**Stage 1 · Mini Agent 起步**）：零 AI 框架、零厂商 SDK，单轮提问、单一非流式协议（Anthropic Messages）、单一受控只读工具，几十行代码看穿最小 Agent Loop 核心闭环。
 2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
 3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
-4. **`stage-4-session-context` / `main`**（当前分支）：改用各语言官方 OpenAI / Anthropic SDK（补齐重试、超时、本地模型配置化、`/usage` 用量统计与 JSONL 工具审计日志），并新增 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
+4. **`stage-4-session-context`**：改用各语言官方 OpenAI / Anthropic SDK（补齐重试、超时、本地模型配置化、`/usage` 用量统计与 JSONL 工具审计日志），并新增 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
+5. **`stage-5-events-hooks` / `main`**（当前分支）：新增类型化生命周期**事件总线（`EventBus`）**、**前置/后置 Hook 拦截管线（代码级 + 声明式 `.agent/hooks.json` 外部脚本 Hook）** 与 **插件机制（`PluginManager` + 内置安全防护与密钥脱敏插件）**，让 Agent 具备接近真实 Coding Agent 的可扩展架构。
 
-## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
+## 与上一阶段（`stage-4-session-context`）的区别与强化点
 
-在第三阶段完成手写 HTTP/SSE 与文件/Shell 审批闭环后，本阶段完成了**官方 SDK 生产化迁移**与**长会话管理闭环**：
+在第四阶段解决长会话持久化与上下文压缩之后，本分支重点解决生产级 Agent 的**可观测解耦、安全护栏拦截与无侵入扩展**问题：
 
-- **官方 SDK 迁移与生产可观测性**：四语言统一迁移至官方 OpenAI / Anthropic SDK，补齐 `--timeout` / `--max-retries`、可配置本地模型（`--base-url` / `--model` / `LOCAL_*`）、`/usage` 统计与 `--audit-log` JSONL 工具审计日志。
-
-- **Session JSON 持久化与跨进程恢复**：
-  - 默认保存到 `<workspace>/.agent/sessions/<sessionId>.json`（可通过 `--session-dir` 自定义），采用临时文件 + 原子重命名防损坏；严格校验 `sessionId`（`[a-zA-Z0-9._-]`），拦截路径穿越。
-  - 每轮成功完成后自动保存；单轮失败或断流依然回滚内存历史，**不会覆盖或破坏磁盘上的旧会话**。
-  - 新增 `--session <id>`、`--session-dir <dir>`、`--resume`（自动恢复最近会话）以及交互命令 `/sessions`、`/save`、`/load <id>`（切换会话时自动清空已记住的工具授权以保障安全）。
-- **按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）**：
-  - 按「真实用户提问 → 工具调用与结果 → 助手最终回复」划分原子轮次，**绝不把 `tool_call` 与对应的 `tool_result` 拆散**。
-  - 默认保留最近 2 轮原始上下文，将更早的历史压缩为结构化摘要对（兼容 OpenAI Chat / Responses / Anthropic 三种协议）。
-  - 采用两级摘要策略：优先调用当前模型（无工具）生成精炼中文摘要；若摘要调用失败或为空，自动回退为确定性抽取摘要，确保压缩流程绝不中断主会话。
-- **上下文窗口 Token 估算与预算监控**：
-  - 零外部 tokenizer 依赖的确定性 Token 估算器，默认预算 `--max-context-tokens 32000`，达到 75% 阈值时在发请求前自动触发压缩。
-  - `/usage` 升级展示当前 `sessionId`、累计请求/Token/耗时、当前上下文估算占比（`~X / Y tokens (Z%)`）与已压缩次数。
-- **离线演示升级**：无参运行自动在临时目录中演练「多轮对话 + 工具审批 → 持久化落盘 → 新建 Agent 实例从磁盘恢复 → `/compact` 压缩旧轮次 → 输出用量与审计摘要」完整流程。
+- **生命周期事件总线（`EventBus`）**：
+  - 统一发布 7 类标准事件：`turn_start`、`llm_request`、`llm_response`、`tool_before`、`tool_after`、`compaction`、`turn_end`。
+  - 支持多订阅者顺序触发、取消订阅、最近 50 条环形缓冲（供 `/events` 查看）以及**监听器异常隔离**（单个订阅者报错绝不中断主循环）。
+- **前置 / 后置 Hook 拦截管线（`HookRegistry` + 外部 Shell Hook）**：
+  - `before_tool`：在审批与执行之前介入，可改写参数或直接拦截（`BLOCK`）；被拦截工具不会触发审批与副作用，审计记录为 `blocked_by_hook`，并将拦截原因作为错误结果回填给模型优雅续跑。
+  - `after_tool`：在工具结果返回给模型前进行检查、脱敏或改写。
+  - **声明式外部脚本 Hook（`.agent/hooks.json` / `--hooks <file>`）**：按 `matcher`（精确工具名或 `*`）匹配，通过 `stdin` 传入 JSON 载荷，约定退出码 `0` 放行（支持 stdout JSON 改写/拦截）、退出码 `2` 显式拦截、其他错误或超时安全降级（fail-open）。
+- **插件机制（`PluginManager`）与内置默认插件**：
+  - 一个插件可通过 `PluginContext` 一次性注册**自定义工具**（自动下发给三种模型协议）、**事件监听器**和 **Hook**。
+  - 默认内置两个实用安全插件（可用 `--no-default-plugins` 关闭）：
+    - `safety-guard`：在审批之前直接拦截危险 Shell 命令（如 `rm -rf /`、`mkfs`、`dd if=`、fork 炸弹）及敏感凭证文件写入（`.env`、`id_rsa`、`*.pem`、`*.key`，允许 `.env.example`），即便开启 `--auto-approve` 依然生效。
+    - `secret-redactor`：在工具输出进入上下文前自动将 `sk-...`、`sk-ant-...`、`ghp_...`、`gho_...`、`AKIA...` 等密钥脱敏为 `[REDACTED]`。
+  - 可选内置 `console-tracer`（通过 `--trace-events` 开启），实时向 `stderr` 打印结构化事件流。
+- **新增 CLI 参数与 REPL 命令**：新增 `--hooks <file>`、`--trace-events`、`--no-default-plugins` 以及 `/plugins`、`/events` 交互命令；无参离线演示新增密钥脱敏与危险命令拦截演示。
 
 ## 核心能力
 
@@ -166,6 +167,9 @@ cd ts-agent && node main.ts --local chat
 
 常用参数与交互命令：
 
+- `--hooks <文件>`：加载外部声明式 Shell Hook 配置 JSON（未指定时若 `<workspace>/.agent/hooks.json` 存在则自动加载）
+- `--trace-events`：启用内置 `console-tracer` 插件，实时向 `stderr` 输出生命周期事件
+- `--no-default-plugins`：禁用内置默认插件（`safety-guard` 与 `secret-redactor`）
 - `--session <id>`：指定会话 ID（若已存在则自动恢复历史与用量统计，否则新建）
 - `--session-dir <dir>`：指定会话存储目录（默认为 `<workspace>/.agent/sessions`）
 - `--resume`：自动恢复 `--session-dir` 中最近更新的会话
@@ -179,6 +183,8 @@ cd ts-agent && node main.ts --local chat
 - `--audit-log <文件路径>`：将每次工具调用与审批决策以 JSONL 格式追加写入审计日志
 - `--no-stream`：关闭 SSE 流式输出，改用普通 JSON 响应
 - `--interactive`：带初始问题启动并在回答后继续多轮交互
+- `/plugins`：查看已加载插件、已注册工具（内置 + 插件扩展）、Hook 与事件监听器数量
+- `/events`：查看当前会话最近记录的生命周期事件（最多 20 条）
 - `/sessions`：列出已保存的本地会话
 - `/save`：立即保存当前会话到磁盘
 - `/load <id>`：加载指定的历史会话（并重置本会话已记住的工具授权）
@@ -237,8 +243,8 @@ coding-agent-from-scratch/
 - [x] **第一阶段**：最小 Agent Loop、Tool Calling、基础消息历史管理
 - [x] **第二阶段**：OpenAI Chat / OpenAI Responses / Anthropic 三种协议、多轮对话、SSE 流式输出与多语言对照实现
 - [x] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
-- [x] **第四阶段**：Session 持久化、上下文压缩与 Token 预算监控（当前分支 `stage-4-session-context`）
-- [ ] **第五阶段**：事件总线、插件机制与 Hook
+- [x] **第四阶段**：Session 持久化、上下文压缩与 Token 预算监控（`stage-4-session-context`）
+- [x] **第五阶段**：事件总线、插件机制与 Hook（当前分支 `stage-5-events-hooks` / `main`）
 - [ ] **第六阶段**：MCP、SubAgent 与任务调度
 - [ ] **第七阶段**：实现 ACP Server，接入外部 Coding Agent 客户端
 
