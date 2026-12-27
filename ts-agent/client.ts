@@ -1,8 +1,9 @@
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-import { description, schema, system } from './agent.ts';
+import { system } from './agent.ts';
 import type { Call, Complete, Emit, Item, Protocol, Reply } from './agent.ts';
+import { toolDefinitions } from './tools.ts';
 
 // 只在供应商 JSON 边界处理动态字段，离开适配器后统一为 Reply。
 type Wire = Record<string, any>;
@@ -15,13 +16,19 @@ export const paths: Record<Protocol, string> = {
 
 export function body(protocol: Protocol, history: readonly Item[], model: string, stream: boolean): Item {
   const base = { model, stream };
-  const tool = { name: 'command', description };
   switch (protocol) {
     case 'chat':
       return {
         ...base,
         messages: [{ role: 'system', content: system }, ...history],
-        tools: [{ type: 'function', function: { ...tool, parameters: schema } }],
+        tools: toolDefinitions.map((tool) => ({
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+          },
+        })),
       };
     case 'responses':
       return {
@@ -30,7 +37,12 @@ export function body(protocol: Protocol, history: readonly Item[], model: string
         instructions: system,
         store: false,
         include: ['reasoning.encrypted_content'],
-        tools: [{ type: 'function', ...tool, parameters: schema }],
+        tools: toolDefinitions.map((tool) => ({
+          type: 'function',
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+        })),
       };
     case 'anthropic':
       return {
@@ -38,7 +50,11 @@ export function body(protocol: Protocol, history: readonly Item[], model: string
         system,
         messages: history,
         max_tokens: 2048,
-        tools: [{ ...tool, input_schema: schema }],
+        tools: toolDefinitions.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          input_schema: tool.parameters,
+        })),
       };
   }
 }
@@ -46,11 +62,11 @@ export function body(protocol: Protocol, history: readonly Item[], model: string
 function toolChoice(protocol: Protocol): Item {
   switch (protocol) {
     case 'chat':
-      return { type: 'function', function: { name: 'command' } };
+      return { type: 'function', function: { name: 'runtime_version' } };
     case 'responses':
-      return { type: 'function', name: 'command' };
+      return { type: 'function', name: 'runtime_version' };
     case 'anthropic':
-      return { type: 'tool', name: 'command' };
+      return { type: 'tool', name: 'runtime_version' };
   }
 }
 
