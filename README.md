@@ -2,7 +2,7 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`main`（与 `prod-sdk` 同步，官方模型 SDK + 生产级可观测性与审计日志）**
+**当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
 
 ## 分支学习路径（由浅入深）
 
@@ -11,25 +11,25 @@
 1. **`stage-1-basic-loop`**（**Stage 1 · Mini Agent 起步**）：零 AI 框架、零厂商 SDK，单轮提问、单一非流式协议（Anthropic Messages）、单一受控只读工具，几十行代码看穿最小 Agent Loop 核心闭环。
 2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
 3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
-4. **`main` / `prod-sdk`**（当前分支）：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
-5. **`stage-4-session-context`**：在官方 SDK 基础上，补齐长会话必备的 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
+4. **`main` / `prod-sdk`**：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
+5. **`stage-4-session-context`**（当前分支）：在官方 SDK 基础上，补齐长会话必备的 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
 
-## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
+## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
 
-在通过前两个分支彻底看懂 HTTP/JSON/SSE 与工具审批底层原理后，本分支展示**接近生产环境的工程落地形态**：
+上一阶段虽然已有官方 SDK、工具审批与累计 Token 统计，但会话历史仍仅保存在进程内存中（重启即丢失）且随对话变长会无限膨胀。本分支重点补齐长会话管理闭环：
 
-- **手写协议层迁移至官方 SDK（保留零 AI 框架）**：
-  - Java：`com.openai:openai-java` + `com.anthropic:anthropic-java`（移除 11 个手写 OkHttp/SSE/DTO/重试文件）
-  - Go：`github.com/openai/openai-go/v3` + `github.com/anthropics/anthropic-sdk-go`（移除手写 `stream.go` SSE 解析器）
-  - TypeScript：`openai` + `@anthropic-ai/sdk`（移除手写 `fetch` 与 SSE 生成器解析）
-  - Python：`openai` + `anthropic`（新增 `pyproject.toml` / `requirements.txt`，移除手写 `urllib` 与 SSE 解析）
-  - 依然保持统一的三种协议（OpenAI Chat / OpenAI Responses / Anthropic Messages）与 `--local` 本机 Splash 联调能力。
-- **内置可靠性与可配置容错**：通过 SDK 原生能力统一接管连接池、指数退避重试与超时控制，新增 `--timeout <秒>`（默认 120s）和 `--max-retries <次数>`（默认 3），并将 401/403/429/超时/网络错误分类为清晰的中文提示。
-- **Token 用量与耗时可观测性（`/usage`）**：每次模型调用自动记录输入/输出/总 Token 数与延迟毫秒数（Chat 流式开启 `include_usage`），进程内累加并在交互模式提供 `/usage` 查看（`/reset` 同步清零）。
-- **结构化工具审计日志（`--audit-log <文件>`）**：每次工具调用（包含自动放行的只读工具、审批通过、执行失败以及用户拒绝的调用）均生成结构化审计事件，支持以 JSONL 格式落盘，便于生产排障与合规回溯。
-- **本地回环真实 SDK 集成测试**：四语言均新增基于本地回环 HTTP 服务的 SDK 端到端集成测试，无需云端 API Key 即可验证真实 SDK 的流式输出、工具调用、Token 统计与错误分类。
-
-> 注：本分支仅引入官方模型客户端 SDK，依然**不引入** LangChain / Spring AI 等重型 Agent 框架，Agent Loop、工具沙箱与审批流程完全透明可控。
+- **Session JSON 持久化与跨进程恢复**：
+  - 默认保存到 `<workspace>/.agent/sessions/<sessionId>.json`（可通过 `--session-dir` 自定义），采用临时文件 + 原子重命名防损坏；严格校验 `sessionId`（`[a-zA-Z0-9._-]`），拦截路径穿越。
+  - 每轮成功完成后自动保存；单轮失败或断流依然回滚内存历史，**不会覆盖或破坏磁盘上的旧会话**。
+  - 新增 `--session <id>`、`--session-dir <dir>`、`--resume`（自动恢复最近会话）以及交互命令 `/sessions`、`/save`、`/load <id>`（切换会话时自动清空已记住的工具授权以保障安全）。
+- **按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）**：
+  - 按「真实用户提问 → 工具调用与结果 → 助手最终回复」划分原子轮次，**绝不把 `tool_call` 与对应的 `tool_result` 拆散**。
+  - 默认保留最近 2 轮原始上下文，将更早的历史压缩为结构化摘要对（兼容 OpenAI Chat / Responses / Anthropic 三种协议）。
+  - 采用两级摘要策略：优先调用当前模型（无工具）生成精炼中文摘要；若摘要调用失败或为空，自动回退为确定性抽取摘要，确保压缩流程绝不中断主会话。
+- **上下文窗口 Token 估算与预算监控**：
+  - 零外部 tokenizer 依赖的确定性 Token 估算器，默认预算 `--max-context-tokens 32000`，达到 75% 阈值时在发请求前自动触发压缩。
+  - `/usage` 升级展示当前 `sessionId`、累计请求/Token/耗时、当前上下文估算占比（`~X / Y tokens (Z%)`）与已压缩次数。
+- **离线演示升级**：无参运行自动在临时目录中演练「多轮对话 + 工具审批 → 持久化落盘 → 新建 Agent 实例从磁盘恢复 → `/compact` 压缩旧轮次 → 输出用量与审计摘要」完整流程。
 
 ## 核心能力
 
@@ -165,6 +165,10 @@ cd ts-agent && node main.ts --local chat
 
 常用参数与交互命令：
 
+- `--session <id>`：指定会话 ID（若已存在则自动恢复历史与用量统计，否则新建）
+- `--session-dir <dir>`：指定会话存储目录（默认为 `<workspace>/.agent/sessions`）
+- `--resume`：自动恢复 `--session-dir` 中最近更新的会话
+- `--max-context-tokens <n>`：上下文 Token 预算上限（默认 `32000`，达到 75% 自动触发压缩）
 - `--base-url <url>`：覆盖模型服务基地址（在 `--local` 与云端模式下均生效）
 - `--model <id>`：覆盖模型 ID（在 `--local` 与云端模式下均生效）
 - `--workspace <dir>`：指定工具允许访问的工作目录根路径（默认为当前目录 `.`）
@@ -174,7 +178,11 @@ cd ts-agent && node main.ts --local chat
 - `--audit-log <文件路径>`：将每次工具调用与审批决策以 JSONL 格式追加写入审计日志
 - `--no-stream`：关闭 SSE 流式输出，改用普通 JSON 响应
 - `--interactive`：带初始问题启动并在回答后继续多轮交互
-- `/usage`：查看当前会话累计的请求次数、输入/输出/总 Token 数与累计耗时
+- `/sessions`：列出已保存的本地会话
+- `/save`：立即保存当前会话到磁盘
+- `/load <id>`：加载指定的历史会话（并重置本会话已记住的工具授权）
+- `/compact`：手动压缩较早轮次的对话上下文
+- `/usage`：查看当前会话 ID、累计请求/Token/耗时、上下文估算占比与压缩次数
 - `/reset`：清空当前进程内的会话历史、Token 统计与本会话已记住的工具授权
 - `/exit`（或 EOF）：退出交互对话
 
@@ -228,7 +236,7 @@ coding-agent-from-scratch/
 - [x] **第一阶段**：最小 Agent Loop、Tool Calling、基础消息历史管理
 - [x] **第二阶段**：OpenAI Chat / OpenAI Responses / Anthropic 三种协议、多轮对话、SSE 流式输出与多语言对照实现
 - [x] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
-- [ ] **第四阶段**：Session 持久化、上下文压缩与 Token 统计
+- [x] **第四阶段**：Session 持久化、上下文压缩与 Token 预算监控（当前分支 `stage-4-session-context`）
 - [ ] **第五阶段**：事件总线、插件机制与 Hook
 - [ ] **第六阶段**：MCP、SubAgent 与任务调度
 - [ ] **第七阶段**：实现 ACP Server，接入外部 Coding Agent 客户端
