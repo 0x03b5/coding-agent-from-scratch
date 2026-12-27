@@ -11,135 +11,143 @@ import (
 	"time"
 )
 
-// 禁用自动重定向，避免认证请求头（x-api-key）被转发到非预期地址。
+var paths = map[string]string{
+	"chat":      "chat/completions",
+	"responses": "responses",
+	"anthropic": "messages",
+}
+
+// 禁用自动重定向，避免认证请求头被转发到非预期地址。
 var httpClient = &http.Client{
-	Timeout: 2 * time.Minute,
+	Timeout: 5 * time.Minute,
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
 }
 
-// Client 负责以非流式方式调用 Anthropic Messages API（/v1/messages）。
+// Client 负责按不同协议构造 HTTP 请求并解析模型响应。
 type Client struct {
-	URL   string
-	Model string
-	Key   string
+	Protocol    string
+	URL         string
+	Model       string
+	Key         string
+	RequireTool bool
 }
 
-// configure 按本机 Splash 模式或云端环境变量构造客户端。
-func configure(local bool) (Client, error) {
+func configure(protocol string, local bool) (Client, error) {
+	path, ok := paths[protocol]
+	if !ok {
+		return Client{}, errors.New("协议应为 chat、responses 或 anthropic")
+	}
+	c := Client{Protocol: protocol}
 	if local {
-		return Client{
-			URL:   "http://127.0.0.1:18354/v1/messages",
-			Model: "local/qwen4",
-		}, nil
+		c.URL = "http://127.0.0.1:18354/v1/" + path
+		c.Model = "local/qwen4"
+		return c, nil
 	}
-
-	url := strings.TrimSpace(os.Getenv("ANTHROPIC_MESSAGES_URL"))
-	if url == "" {
-		url = "https://api.anthropic.com/v1/messages"
+	prefix := "OPENAI"
+	if protocol == "anthropic" {
+		prefix = "ANTHROPIC"
+		c.URL = os.Getenv("ANTHROPIC_MESSAGES_URL")
+		if c.URL == "" {
+			c.URL = "https://api.anthropic.com/v1/messages"
+		}
+	} else {
+		base := os.Getenv("OPENAI_BASE_URL")
+		if base == "" {
+			base = "https://api.openai.com/v1"
+		}
+		c.URL = strings.TrimRight(base, "/") + "/" + path
 	}
-	key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
-	model := strings.TrimSpace(os.Getenv("ANTHROPIC_MODEL"))
-	if model == "" || key == "" {
-		return Client{}, errors.New("请设置 ANTHROPIC_MODEL 和 ANTHROPIC_API_KEY")
+	c.Key = os.Getenv(prefix + "_API_KEY")
+	c.Model = os.Getenv(prefix + "_MODEL")
+	if c.Model == "" || c.Key == "" {
+		return Client{}, fmt.Errorf("请设置 %s_MODEL 和 %s_API_KEY", prefix, prefix)
 	}
-	return Client{
-		URL:   url,
-		Model: model,
-		Key:   key,
-	}, nil
+	return c, nil
 }
 
-// Complete 发送一次非流式 POST /v1/messages 请求，并把响应解析为 Reply。
-func (c Client) Complete(messages []Object) (Reply, error) {
-	body := Object{
-		"model":      c.Model,
-		"max_tokens": 2048,
-		"system":     systemPrompt,
-		"messages":   messages,
-		"tools": []Object{
-			{
-				"name":         "command",
-				"description":  toolDescription,
-				"input_schema": commandSchema,
-			},
-		},
+func (c Client) body(history []Object, stream bool) Object {
+	b := Object{"model": c.Model, "stream": stream}
+	tool := Object{"name": "command", "description": description}
+	switch c.Protocol {
+	case "chat":
+		b["messages"] = append([]Object{{"role": "system", "content": systemPrompt}}, history...)
+		tool["parameters"] = schema
+		tool = Object{"type": "function", "function": tool}
+	case "responses":
+		b["input"] = history
+		b["instructions"] = systemPrompt
+		b["store"] = false
+		b["include"] = []string{"reasoning.encrypted_content"}
+		tool["type"] = "function"
+		tool["parameters"] = schema
+	case "anthropic":
+		b["messages"] = history
+		b["system"] = systemPrompt
+		b["max_tokens"] = 2048
+		tool["input_schema"] = schema
 	}
+	b["tools"] = []Object{tool}
+	// 只在收到用户文本提问时强制调用；Anthropic 的 tool_result 虽然 role 也是 user，但 content 是切片，str(...) 会返回空串。
+	if c.RequireTool && len(history) > 0 {
+		last := history[len(history)-1]
+		if last["role"] == "user" && str(last["content"]) != "" {
+			switch c.Protocol {
+			case "chat":
+				b["tool_choice"] = Object{"type": "function", "function": Object{"name": "command"}}
+			case "responses":
+				b["tool_choice"] = Object{"type": "function", "name": "command"}
+			case "anthropic":
+				b["tool_choice"] = Object{"type": "tool", "name": "command"}
+			}
+		}
+	}
+	return b
+}
 
-	payload, err := json.Marshal(body)
+func (c Client) Complete(history []Object, emit Emit) (Reply, error) {
+	payload, err := json.Marshal(c.body(history, emit != nil))
 	if err != nil {
 		return Reply{}, err
 	}
-
 	req, err := http.NewRequest(http.MethodPost, c.URL, bytes.NewReader(payload))
 	if err != nil {
 		return Reply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	if c.Key != "" {
-		req.Header.Set("x-api-key", c.Key)
+	if emit != nil {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
 	}
-
+	if c.Protocol == "anthropic" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if c.Key != "" {
+			req.Header.Set("x-api-key", c.Key)
+		}
+	} else if c.Key != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Key)
+	}
 	res, err := httpClient.Do(req)
 	if err != nil {
 		return Reply{}, err
 	}
-	// defer 类似 Java 的 try-with-resources，函数返回时自动关闭响应体。
 	defer func() { _ = res.Body.Close() }()
-
 	if res.StatusCode != http.StatusOK {
 		return Reply{}, fmt.Errorf("模型请求失败 HTTP %d", res.StatusCode)
 	}
-
+	if emit != nil {
+		return readStream(c.Protocol, res.Body, emit)
+	}
 	var data Object
 	if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
 		return Reply{}, err
 	}
-	return parseAnthropicReply(data)
+	return parse(c.Protocol, data)
 }
 
-// parseAnthropicReply 从 Anthropic Messages 响应 JSON 中提取文本、工具调用，并校验 stop_reason。
-func parseAnthropicReply(data Object) (Reply, error) {
-	reply := Reply{
-		Items: []Object{
-			{"role": "assistant", "content": data["content"]},
-		},
-	}
-
-	for _, entry := range list(data["content"]) {
-		block := obj(entry)
-		switch block["type"] {
-		case "text":
-			reply.Text += str(block["text"])
-		case "tool_use":
-			reply.Calls = append(reply.Calls, Call{
-				ID:   str(block["id"]),
-				Name: str(block["name"]),
-				Args: obj(block["input"]),
-			})
-		}
-	}
-
-	stopReason := str(data["stop_reason"])
-	if len(reply.Calls) > 0 && stopReason != "tool_use" {
-		return Reply{}, fmt.Errorf("Anthropic 回复不完整（stop_reason=%q）", stopReason)
-	}
-	if len(reply.Calls) == 0 && stopReason != "end_turn" {
-		return Reply{}, fmt.Errorf("Anthropic 回复不完整（stop_reason=%q）", stopReason)
-	}
-
-	for _, call := range reply.Calls {
-		if call.ID == "" || call.Name == "" || call.Args == nil {
-			return Reply{}, errors.New("工具调用不完整")
-		}
-	}
-	return reply, nil
-}
-
-// v.(string) 是 Go 的类型断言。用 _ 忽略第二个返回值时，字段缺失会安全返回空值。
+// v.(string) 是类型断言。逗号后的 _ 忽略是否成功，缺少可选字段时得到空值。
 func str(v any) string {
 	s, _ := v.(string)
 	return s
@@ -153,4 +161,90 @@ func obj(v any) Object {
 func list(v any) []any {
 	arr, _ := v.([]any)
 	return arr
+}
+
+func choice(data Object) Object {
+	choices := list(data["choices"])
+	if len(choices) == 0 {
+		return nil
+	}
+	return obj(choices[0])
+}
+
+func parse(protocol string, d Object) (Reply, error) {
+	var r Reply
+	var reason string
+	switch protocol {
+	case "chat":
+		first := choice(d)
+		msg := obj(first["message"])
+		r.Items = []Object{msg}
+		r.Text = str(msg["content"])
+		reason = str(first["finish_reason"])
+		for _, entry := range list(msg["tool_calls"]) {
+			item := obj(entry)
+			fn := obj(item["function"])
+			call, err := functionCall(str(item["id"]), fn)
+			if err != nil {
+				return Reply{}, err
+			}
+			r.Calls = append(r.Calls, call)
+		}
+		if (len(r.Calls) > 0 && reason != "tool_calls") || (len(r.Calls) == 0 && reason != "stop") {
+			return Reply{}, errors.New("Chat 回复不完整")
+		}
+	case "responses":
+		if d["status"] != "completed" {
+			return Reply{}, errors.New("Responses 回复不完整")
+		}
+		for _, entry := range list(d["output"]) {
+			item := obj(entry)
+			r.Items = append(r.Items, item)
+			switch item["type"] {
+			case "message":
+				for _, p := range list(item["content"]) {
+					r.Text += str(obj(p)["text"]) + str(obj(p)["refusal"])
+				}
+			case "function_call":
+				call, err := functionCall(str(item["call_id"]), item)
+				if err != nil {
+					return Reply{}, err
+				}
+				r.Calls = append(r.Calls, call)
+			}
+		}
+	case "anthropic":
+		r.Items = []Object{{"role": "assistant", "content": d["content"]}}
+		for _, entry := range list(d["content"]) {
+			block := obj(entry)
+			switch block["type"] {
+			case "text":
+				r.Text += str(block["text"])
+			case "tool_use":
+				r.Calls = append(r.Calls, Call{
+					ID:   str(block["id"]),
+					Name: str(block["name"]),
+					Args: obj(block["input"]),
+				})
+			}
+		}
+		reason = str(d["stop_reason"])
+		if (len(r.Calls) > 0 && reason != "tool_use") || (len(r.Calls) == 0 && reason != "end_turn") {
+			return Reply{}, errors.New("Anthropic 回复不完整")
+		}
+	default:
+		return Reply{}, fmt.Errorf("不支持的协议: %s", protocol)
+	}
+	for _, c := range r.Calls {
+		if c.Name == "" || c.ID == "" || c.Args == nil {
+			return Reply{}, errors.New("工具调用不完整")
+		}
+	}
+	return r, nil
+}
+
+func functionCall(id string, fn Object) (Call, error) {
+	c := Call{ID: id, Name: str(fn["name"])}
+	err := json.Unmarshal([]byte(str(fn["arguments"])), &c.Args)
+	return c, err
 }
