@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHistoryAndRollback(t *testing.T) {
@@ -51,58 +53,118 @@ func TestLimitAndUnknownTool(t *testing.T) {
 	}
 }
 
-func TestInterleavedCallsAndDisconnect(t *testing.T) {
-	raw := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{"}},{"index":1,"id":"b","function":{"name":"two","arguments":"{"}}]}}]}
-
-data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"n\":2}"}},{"index":0,"function":{"arguments":"\"n\":1}"}}]},"finish_reason":"tool_calls"}]}
-
-`
-	emit := func(string) { t.Fatal("不应打印工具参数") }
-	if _, err := readStream("chat", strings.NewReader(raw), emit); err == nil {
-		t.Fatal("提前断流应失败")
+func TestSessionUsageAccumulationAndReset(t *testing.T) {
+	step := 0
+	agent := Agent{
+		Protocol:      "chat",
+		WorkspaceRoot: t.TempDir(),
+		Complete: func(history []Object, _ Emit) (Reply, error) {
+			step++
+			if step == 1 {
+				return Reply{
+					Calls:      []Call{{ID: "c1", Name: "runtime_version", Args: Object{}}},
+					Items:      []Object{{"role": "assistant", "content": "call"}},
+					Usage:      Usage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
+					DurationMs: 15,
+				}, nil
+			}
+			return Reply{
+				Text:       "done",
+				Items:      []Object{{"role": "assistant", "content": "done"}},
+				Usage:      Usage{InputTokens: 150, OutputTokens: 30}, // TotalTokens=0 应自动相加为 180
+				DurationMs: 25,
+			}, nil
+		},
 	}
-	reply, err := readStream("chat", strings.NewReader(raw+"data: [DONE]\n\n"), emit)
-	if err != nil || len(reply.Calls) != 2 || reply.Calls[0].Args["n"] != float64(1) || reply.Calls[1].Args["n"] != float64(2) {
-		t.Fatalf("%v %v", reply.Calls, err)
+
+	if _, err := agent.Send("查版本", nil); err != nil {
+		t.Fatal(err)
+	}
+	u := agent.Usage()
+	if u.Requests != 2 || u.InputTokens != 250 || u.OutputTokens != 50 || u.TotalTokens != 300 || u.TotalLatencyMs != 40 {
+		t.Fatalf("SessionUsage 累计结果异常: %+v", u)
+	}
+
+	agent.Reset()
+	if got := agent.Usage(); got != (SessionUsage{}) {
+		t.Fatalf("Reset 应清空 SessionUsage，实际=%+v", got)
 	}
 }
 
-func TestClientToolDefinitionsAndRequireTool(t *testing.T) {
-	expectedNames := []string{"runtime_version", "list_files", "read_file", "write_file", "edit_file", "shell"}
-	history := []Object{{"role": "user", "content": "查询版本"}}
+func TestJSONLAuditLogging(t *testing.T) {
+	ws := t.TempDir()
+	logPath := filepath.Join(ws, "logs", "audit.jsonl")
 
-	for _, protocol := range []string{"chat", "responses", "anthropic"} {
-		t.Run(protocol, func(t *testing.T) {
-			c := Client{Protocol: protocol, Model: "test-model", RequireTool: true}
-			body := c.body(history, false)
-			tools, ok := body["tools"].([]Object)
-			if !ok || len(tools) != len(expectedNames) {
-				t.Fatalf("工具数量不正确: %v", body["tools"])
-			}
-			var gotNames []string
-			for _, tool := range tools {
-				if protocol == "chat" {
-					gotNames = append(gotNames, str(obj(tool["function"])["name"]))
-				} else {
-					gotNames = append(gotNames, str(tool["name"]))
-				}
-			}
-			if !slices.Equal(gotNames, expectedNames) {
-				t.Fatalf("工具列表不匹配: got=%v want=%v", gotNames, expectedNames)
-			}
+	logger, closeLog, err := newJSONLAuditLogger(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			choiceObj := obj(body["tool_choice"])
-			switch protocol {
-			case "chat":
-				if str(obj(choiceObj["function"])["name"]) != "runtime_version" {
-					t.Fatalf("chat tool_choice 错误: %v", choiceObj)
-				}
-			case "responses", "anthropic":
-				if str(choiceObj["name"]) != "runtime_version" {
-					t.Fatalf("%s tool_choice 错误: %v", protocol, choiceObj)
-				}
+	step := 0
+	agent := Agent{
+		Protocol:      "chat",
+		WorkspaceRoot: ws,
+		AuditLogger:   logger,
+		Approver: func(req ApprovalRequest) ApprovalDecision {
+			if req.ToolName == "write_file" {
+				return AllowOnce
 			}
-		})
+			return Deny
+		},
+		Complete: func(history []Object, _ Emit) (Reply, error) {
+			step++
+			switch step {
+			case 1:
+				return Reply{
+					Calls: []Call{
+						{ID: "1", Name: "runtime_version", Args: Object{}},
+						{ID: "2", Name: "write_file", Args: Object{"path": "ok.txt", "content": "hello"}},
+						{ID: "3", Name: "edit_file", Args: Object{"path": "ok.txt", "old_text": "hello", "new_text": "world"}},
+					},
+					Items: []Object{{"role": "assistant", "content": "tools"}},
+				}, nil
+			default:
+				return Reply{Text: "finished", Items: []Object{{"role": "assistant", "content": "finished"}}}, nil
+			}
+		},
+	}
+
+	if _, err := agent.Send("测试审计日志", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeLog(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("应写入 3 条 JSONL 审计记录，实际=%d:\n%s", len(lines), string(raw))
+	}
+
+	var events []AuditEvent
+	for _, line := range lines {
+		var ev AuditEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("审计日志行不是合法 JSON: %v (%s)", err, line)
+		}
+		if ev.Timestamp == "" {
+			t.Fatalf("审计记录缺少 timestamp: %+v", ev)
+		}
+		events = append(events, ev)
+	}
+
+	if events[0].ToolName != "runtime_version" || events[0].Risk != RiskReadOnly || events[0].Decision != AutoReadOnly || events[0].Error {
+		t.Fatalf("第 1 条只读审计记录异常: %+v", events[0])
+	}
+	if events[1].ToolName != "write_file" || events[1].Risk != RiskWrite || events[1].Decision != AllowOnce || events[1].Error {
+		t.Fatalf("第 2 条允许写入审计记录异常: %+v", events[1])
+	}
+	if events[2].ToolName != "edit_file" || events[2].Risk != RiskWrite || events[2].Decision != Deny || !events[2].Error {
+		t.Fatalf("第 3 条拒绝编辑审计记录异常: %+v", events[2])
 	}
 }
 
@@ -185,11 +247,9 @@ func TestApprovalAllowSessionAndReset(t *testing.T) {
 		},
 	}
 
-	// 第 1 次触发审批并选择 AllowSession
 	if _, err := agent.Send("第一次写", nil); err != nil {
 		t.Fatal(err)
 	}
-	// 第 2 次应命中会话白名单，不再提示审批
 	if _, err := agent.Send("第二次写", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +257,6 @@ func TestApprovalAllowSessionAndReset(t *testing.T) {
 		t.Fatalf("AllowSession 应只提示 1 次，实际=%d", prompts)
 	}
 
-	// Reset 后应清空会话授权，第 3 次必须再次提示审批
 	agent.Reset()
 	if _, err := agent.Send("重置后第三次写", nil); err != nil {
 		t.Fatal(err)
@@ -232,7 +291,6 @@ func TestApprovalDenyAndFailClosed(t *testing.T) {
 						Items: []Object{{"role": "assistant", "content": []Object{{"type": "text", "text": "trying write"}}}},
 					}, nil
 				}
-				// 检查 Anthropic 协议下回传给模型的 tool_result
 				last := history[len(history)-1]
 				blocks, _ := last["content"].([]Object)
 				if len(blocks) == 1 {
@@ -264,16 +322,14 @@ func TestApprovalDenyAndFailClosed(t *testing.T) {
 		agent := Agent{
 			Protocol:      "chat",
 			WorkspaceRoot: ws,
-			Approver:      nil, // 未配置审批器
+			Approver:      nil,
 		}
 
-		// 只读工具仍然允许执行
 		ver, failed := agent.executeWithApproval(Call{ID: "r1", Name: "runtime_version", Args: Object{}})
 		if failed || ver != runtime.Version() {
 			t.Fatalf("只读工具应自动放行: ver=%q failed=%v", ver, failed)
 		}
 
-		// 写/执行工具必须 fail-closed 拒绝
 		msg, failed := agent.executeWithApproval(Call{
 			ID:   "w1",
 			Name: "shell",
@@ -300,7 +356,7 @@ func TestSplash(t *testing.T) {
 	}
 	for _, protocol := range []string{"chat", "responses", "anthropic"} {
 		t.Run(protocol, func(t *testing.T) {
-			c, err := configure(protocol, true)
+			c, err := configure(protocol, true, 60*time.Second, 1, "", "")
 			if err != nil {
 				t.Fatal(err)
 			}

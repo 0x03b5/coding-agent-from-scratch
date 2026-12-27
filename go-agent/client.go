@@ -1,170 +1,738 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	anthropic "github.com/anthropics/anthropic-sdk-go"
+	anthropicopt "github.com/anthropics/anthropic-sdk-go/option"
+	anthropicparam "github.com/anthropics/anthropic-sdk-go/packages/param"
+	openai "github.com/openai/openai-go/v3"
+	openaiopt "github.com/openai/openai-go/v3/option"
+	openaiparam "github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v3/shared"
 )
 
-var paths = map[string]string{
-	"chat":      "chat/completions",
-	"responses": "responses",
-	"anthropic": "messages",
-}
+const (
+	defaultTimeoutSeconds = 120
+	defaultMaxRetries     = 3
+	defaultLocalBaseURL   = "http://127.0.0.1:18354/v1"
+	defaultLocalModel     = "local/qwen4"
+	defaultLocalAPIKey    = "local"
+)
 
-// 禁用自动重定向，避免认证请求头被转发到非预期地址。
-var httpClient = &http.Client{
-	Timeout: 5 * time.Minute,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
-
-// Client 负责按不同协议构造 HTTP 请求并解析模型响应。
+// Client 封装官方 OpenAI Go SDK 与 Anthropic Go SDK，统一对外暴露 Complete 方法。
 type Client struct {
 	Protocol    string
-	URL         string
+	BaseURL     string
 	Model       string
 	Key         string
+	Timeout     time.Duration
+	MaxRetries  int
 	RequireTool bool
 }
 
-func configure(protocol string, local bool) (Client, error) {
-	path, ok := paths[protocol]
-	if !ok {
+// configure 按协议与运行模式（本机预设/自定义本地模型或云端环境变量）初始化官方 SDK 客户端配置。
+// 优先级：CLI 参数（baseURLOverride / modelOverride） > 环境变量 > 默认值。
+// 在 local=true 模式下严格隔离云端密钥，不读取 OPENAI_API_KEY / ANTHROPIC_API_KEY。
+func configure(protocol string, local bool, timeout time.Duration, maxRetries int, baseURLOverride, modelOverride string) (Client, error) {
+	switch protocol {
+	case "chat", "responses", "anthropic":
+	default:
 		return Client{}, errors.New("协议应为 chat、responses 或 anthropic")
 	}
-	c := Client{Protocol: protocol}
+	if timeout <= 0 {
+		timeout = time.Duration(defaultTimeoutSeconds) * time.Second
+	}
+	if maxRetries < 0 {
+		maxRetries = defaultMaxRetries
+	}
+
+	c := Client{
+		Protocol:   protocol,
+		Timeout:    timeout,
+		MaxRetries: maxRetries,
+	}
 	if local {
-		c.URL = "http://127.0.0.1:18354/v1/" + path
-		c.Model = "local/qwen4"
+		rawBase := firstNonEmpty(baseURLOverride, os.Getenv("LOCAL_BASE_URL"), defaultLocalBaseURL)
+		if protocol == "anthropic" {
+			// anthropic-sdk-go 会自动在 BaseURL 后拼接 /v1/messages。
+			c.BaseURL = normalizeAnthropicBaseURL(rawBase)
+		} else {
+			// openai-go 会在 BaseURL 后拼接 /chat/completions 或 /responses。
+			c.BaseURL = normalizeOpenAIBaseURL(rawBase)
+		}
+		c.Model = firstNonEmpty(modelOverride, os.Getenv("LOCAL_MODEL"), defaultLocalModel)
+		// 严格隔离云端密钥：仅读取 LOCAL_API_KEY，未设置时使用占位密钥 "local"。
+		c.Key = firstNonEmpty(os.Getenv("LOCAL_API_KEY"), defaultLocalAPIKey)
 		return c, nil
 	}
+
 	prefix := "OPENAI"
 	if protocol == "anthropic" {
 		prefix = "ANTHROPIC"
-		c.URL = os.Getenv("ANTHROPIC_MESSAGES_URL")
-		if c.URL == "" {
-			c.URL = "https://api.anthropic.com/v1/messages"
-		}
+		rawBase := firstNonEmpty(
+			baseURLOverride,
+			os.Getenv("ANTHROPIC_BASE_URL"),
+			// 兼容上一阶段使用的 ANTHROPIC_MESSAGES_URL 环境变量。
+			os.Getenv("ANTHROPIC_MESSAGES_URL"),
+			"https://api.anthropic.com",
+		)
+		c.BaseURL = normalizeAnthropicBaseURL(rawBase)
 	} else {
-		base := os.Getenv("OPENAI_BASE_URL")
-		if base == "" {
-			base = "https://api.openai.com/v1"
-		}
-		c.URL = strings.TrimRight(base, "/") + "/" + path
+		rawBase := firstNonEmpty(
+			baseURLOverride,
+			os.Getenv("OPENAI_BASE_URL"),
+			"https://api.openai.com/v1",
+		)
+		c.BaseURL = normalizeOpenAIBaseURL(rawBase)
 	}
-	c.Key = os.Getenv(prefix + "_API_KEY")
-	c.Model = os.Getenv(prefix + "_MODEL")
+	c.Key = strings.TrimSpace(os.Getenv(prefix + "_API_KEY"))
+	c.Model = firstNonEmpty(modelOverride, os.Getenv(prefix+"_MODEL"))
 	if c.Model == "" || c.Key == "" {
-		return Client{}, fmt.Errorf("请设置 %s_MODEL 和 %s_API_KEY", prefix, prefix)
+		return Client{}, fmt.Errorf("请设置 %s_MODEL（或 --model）和 %s_API_KEY", prefix, prefix)
 	}
 	return c, nil
 }
 
-func (c Client) body(history []Object, stream bool) Object {
-	b := Object{"model": c.Model, "stream": stream}
-	tools := make([]Object, 0, len(allTools))
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// normalizeOpenAIBaseURL 规范化 OpenAI 兼容端点地址：
+// 去掉末尾斜杠及误传的 /chat/completions、/responses 后缀；若仅传入 host（无路径），自动补齐 /v1。
+func normalizeOpenAIBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	switch {
+	case strings.HasSuffix(trimmed, "/chat/completions"):
+		trimmed = strings.TrimSuffix(trimmed, "/chat/completions")
+	case strings.HasSuffix(trimmed, "/responses"):
+		trimmed = strings.TrimSuffix(trimmed, "/responses")
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" && u.Path == "" {
+		return trimmed + "/v1"
+	}
+	return trimmed
+}
+
+// normalizeAnthropicBaseURL 兼容传入 https://host、https://host/v1 或 https://host/v1/messages 等形式，
+// 去掉末尾的 /v1/messages 或 /v1，确保 anthropic-sdk-go 始终请求到 /v1/messages。
+func normalizeAnthropicBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	switch {
+	case strings.HasSuffix(trimmed, "/v1/messages"):
+		trimmed = strings.TrimSuffix(trimmed, "/v1/messages")
+	case strings.HasSuffix(trimmed, "/v1"):
+		trimmed = strings.TrimSuffix(trimmed, "/v1")
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
+func (c Client) effectiveTimeout() time.Duration {
+	if c.Timeout <= 0 {
+		return time.Duration(defaultTimeoutSeconds) * time.Second
+	}
+	return c.Timeout
+}
+
+func (c Client) effectiveRetries() int {
+	if c.MaxRetries < 0 {
+		return 0
+	}
+	return c.MaxRetries
+}
+
+// requestContext 为单次 Complete 调用创建总超时上下文（覆盖所有重试尝试）。
+func (c Client) requestContext() (context.Context, context.CancelFunc) {
+	attemptTimeout := c.effectiveTimeout()
+	totalTimeout := attemptTimeout * time.Duration(c.effectiveRetries()+1)
+	return context.WithTimeout(context.Background(), totalTimeout)
+}
+
+func (c Client) newOpenAIClient() openai.Client {
+	apiKey := c.Key
+	if apiKey == "" {
+		apiKey = defaultLocalAPIKey
+	}
+	opts := []openaiopt.RequestOption{
+		openaiopt.WithAPIKey(apiKey),
+		openaiopt.WithRequestTimeout(c.effectiveTimeout()),
+		openaiopt.WithMaxRetries(c.effectiveRetries()),
+	}
+	if c.BaseURL != "" {
+		opts = append(opts, openaiopt.WithBaseURL(normalizeOpenAIBaseURL(c.BaseURL)+"/"))
+	}
+	return openai.NewClient(opts...)
+}
+
+func (c Client) newAnthropicClient() anthropic.Client {
+	apiKey := c.Key
+	if apiKey == "" {
+		apiKey = defaultLocalAPIKey
+	}
+	opts := []anthropicopt.RequestOption{
+		anthropicopt.WithAPIKey(apiKey),
+		anthropicopt.WithRequestTimeout(c.effectiveTimeout()),
+		anthropicopt.WithMaxRetries(c.effectiveRetries()),
+	}
+	if c.BaseURL != "" {
+		opts = append(opts, anthropicopt.WithBaseURL(normalizeAnthropicBaseURL(c.BaseURL)))
+	}
+	return anthropic.NewClient(opts...)
+}
+
+// Complete 使用官方 SDK 发起单次模型请求，根据 emit 是否为 nil 自动选择流式或非流式。
+func (c Client) Complete(history []Object, emit Emit) (Reply, error) {
+	ctx, cancel := c.requestContext()
+	defer cancel()
+
+	start := time.Now()
+	var (
+		reply Reply
+		err   error
+	)
 	switch c.Protocol {
 	case "chat":
-		b["messages"] = append([]Object{{"role": "system", "content": systemPrompt}}, history...)
-		for _, def := range allTools {
-			tools = append(tools, Object{
+		reply, err = c.completeChat(ctx, history, emit)
+	case "responses":
+		reply, err = c.completeResponses(ctx, history, emit)
+	case "anthropic":
+		reply, err = c.completeAnthropic(ctx, history, emit)
+	default:
+		return Reply{}, fmt.Errorf("不支持的协议: %s", c.Protocol)
+	}
+	if err != nil {
+		return Reply{}, err
+	}
+	reply.DurationMs = time.Since(start).Milliseconds()
+	return reply, nil
+}
+
+// shouldForceTool 判断当前是否是用户文本提问（避免在回传工具结果时再次强制调用工具）。
+func (c Client) shouldForceTool(history []Object) bool {
+	if !c.RequireTool || len(history) == 0 {
+		return false
+	}
+	last := history[len(history)-1]
+	return last["role"] == "user" && str(last["content"]) != ""
+}
+
+// -------------------- OpenAI Chat Completions --------------------
+
+func (c Client) buildChatParams(history []Object, streaming bool) openai.ChatCompletionNewParams {
+	messages := make([]openai.ChatCompletionMessageParamUnion, 0, len(history)+1)
+	messages = append(messages, openai.SystemMessage(systemPrompt))
+	for _, item := range history {
+		switch item["role"] {
+		case "user":
+			messages = append(messages, openai.UserMessage(str(item["content"])))
+		case "tool":
+			messages = append(messages, openai.ToolMessage(str(item["content"]), str(item["tool_call_id"])))
+		default:
+			// 使用 param.Override 原样回传 assistant 消息（包含 tool_calls、reasoning_content 等字段）。
+			messages = append(messages, openaiparam.Override[openai.ChatCompletionMessageParamUnion](item))
+		}
+	}
+
+	tools := make([]openai.ChatCompletionToolUnionParam, 0, len(allTools))
+	for _, def := range allTools {
+		tools = append(tools, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
+			Name:        def.Name,
+			Description: openaiparam.NewOpt(def.Description),
+			Parameters:  shared.FunctionParameters(def.Schema),
+		}))
+	}
+
+	params := openai.ChatCompletionNewParams{
+		Model:    shared.ChatModel(c.Model),
+		Messages: messages,
+		Tools:    tools,
+	}
+	if streaming {
+		params.StreamOptions = openai.ChatCompletionStreamOptionsParam{
+			IncludeUsage: openaiparam.NewOpt(true),
+		}
+	}
+	if c.shouldForceTool(history) {
+		params.ToolChoice = openai.ToolChoiceOptionFunctionToolChoice(
+			openai.ChatCompletionNamedToolChoiceFunctionParam{Name: "runtime_version"},
+		)
+	}
+	return params
+}
+
+func (c Client) completeChat(ctx context.Context, history []Object, emit Emit) (Reply, error) {
+	sdk := c.newOpenAIClient()
+	params := c.buildChatParams(history, emit != nil)
+
+	if emit == nil {
+		res, err := sdk.Chat.Completions.New(ctx, params)
+		if err != nil {
+			return Reply{}, classifySDKError("chat", err)
+		}
+		return parseChatCompletion(res, res.Usage)
+	}
+
+	stream := sdk.Chat.Completions.NewStreaming(ctx, params)
+	defer func() { _ = stream.Close() }()
+
+	// ChatCompletionAccumulator 是官方 SDK 提供的流式累加器，自动按 index 拼接交错的工具调用参数。
+	var acc openai.ChatCompletionAccumulator
+	var lastUsage openai.CompletionUsage
+	for stream.Next() {
+		chunk := stream.Current()
+		acc.AddChunk(chunk)
+		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+			emit(chunk.Choices[0].Delta.Content)
+		}
+		if chunk.Usage.TotalTokens > 0 || chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
+			lastUsage = chunk.Usage
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return Reply{}, classifySDKError("chat", err)
+	}
+	if acc.Usage.TotalTokens > 0 || acc.Usage.PromptTokens > 0 || acc.Usage.CompletionTokens > 0 {
+		lastUsage = acc.Usage
+	}
+	return parseChatCompletion(&acc.ChatCompletion, lastUsage)
+}
+
+func parseChatCompletion(res *openai.ChatCompletion, usage openai.CompletionUsage) (Reply, error) {
+	if res == nil || len(res.Choices) == 0 {
+		return Reply{}, errors.New("Chat 回复缺少 choices")
+	}
+	first := res.Choices[0]
+	msg := first.Message
+
+	// 直接从结构体字段构造 assistant 历史消息，兼容非流式响应和 ChatCompletionAccumulator（后者不填充 RawJSON）。
+	itemObj := Object{
+		"role":    "assistant",
+		"content": msg.Content,
+	}
+	if extra, ok := msg.JSON.ExtraFields["reasoning_content"]; ok && extra.Valid() {
+		var reasoning string
+		if err := json.Unmarshal([]byte(extra.Raw()), &reasoning); err == nil && reasoning != "" {
+			itemObj["reasoning_content"] = reasoning
+		}
+	}
+
+	reply := Reply{
+		Text: msg.Content,
+		Usage: Usage{
+			InputTokens:  usage.PromptTokens,
+			OutputTokens: usage.CompletionTokens,
+			TotalTokens:  usage.TotalTokens,
+		},
+	}
+	if len(msg.ToolCalls) > 0 {
+		rawCalls := make([]Object, 0, len(msg.ToolCalls))
+		for _, tc := range msg.ToolCalls {
+			args, err := parseJSONArgs(tc.Function.Arguments)
+			if err != nil {
+				return Reply{}, fmt.Errorf("解析 Chat 工具参数失败: %w", err)
+			}
+			reply.Calls = append(reply.Calls, Call{
+				ID:   tc.ID,
+				Name: tc.Function.Name,
+				Args: args,
+			})
+			rawCalls = append(rawCalls, Object{
+				"id":   tc.ID,
 				"type": "function",
 				"function": Object{
-					"name":        def.Name,
-					"description": def.Description,
-					"parameters":  def.Schema,
+					"name":      tc.Function.Name,
+					"arguments": tc.Function.Arguments,
 				},
 			})
 		}
-	case "responses":
-		b["input"] = history
-		b["instructions"] = systemPrompt
-		b["store"] = false
-		b["include"] = []string{"reasoning.encrypted_content"}
-		for _, def := range allTools {
-			tools = append(tools, Object{
-				"type":        "function",
-				"name":        def.Name,
-				"description": def.Description,
-				"parameters":  def.Schema,
+		itemObj["tool_calls"] = rawCalls
+	}
+	reply.Items = []Object{itemObj}
+
+	reason := first.FinishReason
+	if (len(reply.Calls) > 0 && reason != "tool_calls") || (len(reply.Calls) == 0 && reason != "stop") {
+		return Reply{}, fmt.Errorf("Chat 回复不完整（finish_reason=%q）", reason)
+	}
+	if err := validateCalls(reply.Calls); err != nil {
+		return Reply{}, err
+	}
+	return reply, nil
+}
+
+// -------------------- OpenAI Responses API --------------------
+
+func (c Client) buildResponsesParams(history []Object) responses.ResponseNewParams {
+	inputItems := make(responses.ResponseInputParam, 0, len(history))
+	for _, item := range history {
+		switch {
+		case item["role"] == "user":
+			inputItems = append(inputItems, responses.ResponseInputItemParamOfMessage(
+				str(item["content"]),
+				responses.EasyInputMessageRoleUser,
+			))
+		case item["type"] == "function_call_output":
+			inputItems = append(inputItems, responses.ResponseInputItemUnionParam{
+				OfFunctionCallOutput: &responses.ResponseInputItemFunctionCallOutputParam{
+					CallID: openaiparam.NewOpt(str(item["call_id"])),
+					Output: responses.ResponseInputItemFunctionCallOutputOutputUnionParam{
+						OfString: openaiparam.NewOpt(str(item["output"])),
+					},
+				},
 			})
+		default:
+			inputItems = append(inputItems, openaiparam.Override[responses.ResponseInputItemUnionParam](item))
 		}
-	case "anthropic":
-		b["messages"] = history
-		b["system"] = systemPrompt
-		b["max_tokens"] = 2048
-		for _, def := range allTools {
-			tools = append(tools, Object{
-				"name":         def.Name,
-				"description":  def.Description,
-				"input_schema": def.Schema,
+	}
+
+	tools := make([]responses.ToolUnionParam, 0, len(allTools))
+	for _, def := range allTools {
+		tool := responses.ToolParamOfFunction(def.Name, def.Schema, false)
+		tool.OfFunction.Description = openaiparam.NewOpt(def.Description)
+		tools = append(tools, tool)
+	}
+
+	params := responses.ResponseNewParams{
+		Model:        shared.ResponsesModel(c.Model),
+		Instructions: openaiparam.NewOpt(systemPrompt),
+		Input:        responses.ResponseNewParamsInputUnion{OfInputItemList: inputItems},
+		Store:        openaiparam.NewOpt(false),
+		Include:      []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+		Tools:        tools,
+	}
+	if c.shouldForceTool(history) {
+		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+			OfFunctionTool: &responses.ToolChoiceFunctionParam{Name: "runtime_version"},
+		}
+	}
+	return params
+}
+
+func (c Client) completeResponses(ctx context.Context, history []Object, emit Emit) (Reply, error) {
+	sdk := c.newOpenAIClient()
+	params := c.buildResponsesParams(history)
+
+	if emit == nil {
+		res, err := sdk.Responses.New(ctx, params)
+		if err != nil {
+			return Reply{}, classifySDKError("responses", err)
+		}
+		return parseResponsesResult(res)
+	}
+
+	stream := sdk.Responses.NewStreaming(ctx, params)
+	defer func() { _ = stream.Close() }()
+
+	var finalResp *responses.Response
+	emitted := false
+	for stream.Next() {
+		event := stream.Current()
+		switch event.Type {
+		case "response.output_text.delta":
+			delta := event.AsResponseOutputTextDelta().Delta
+			if delta != "" {
+				emit(delta)
+				emitted = true
+			}
+		case "response.refusal.delta":
+			delta := event.AsResponseRefusalDelta().Delta
+			if delta != "" {
+				emit(delta)
+				emitted = true
+			}
+		case "response.completed":
+			completed := event.AsResponseCompleted().Response
+			finalResp = &completed
+		case "response.failed", "response.cancelled", "response.incomplete":
+			return Reply{}, fmt.Errorf("Responses 回复不完整（%s）", event.Type)
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return Reply{}, classifySDKError("responses", err)
+	}
+	if finalResp == nil {
+		return Reply{}, errors.New("Responses 流提前结束，未收到 response.completed 事件")
+	}
+	reply, err := parseResponsesResult(finalResp)
+	if err == nil && !emitted && reply.Text != "" {
+		emit(reply.Text)
+	}
+	return reply, err
+}
+
+func parseResponsesResult(res *responses.Response) (Reply, error) {
+	if res == nil || res.Status != responses.ResponseStatusCompleted {
+		return Reply{}, errors.New("Responses 回复不完整")
+	}
+	reply := Reply{
+		Usage: Usage{
+			InputTokens:  res.Usage.InputTokens,
+			OutputTokens: res.Usage.OutputTokens,
+			TotalTokens:  res.Usage.TotalTokens,
+		},
+	}
+	for _, outItem := range res.Output {
+		var rawObj Object
+		if raw := outItem.RawJSON(); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &rawObj); err != nil {
+				return Reply{}, fmt.Errorf("解析 Responses 输出项失败: %w", err)
+			}
+			reply.Items = append(reply.Items, rawObj)
+		}
+		switch outItem.Type {
+		case "message":
+			msg := outItem.AsMessage()
+			for _, part := range msg.Content {
+				reply.Text += part.Text + part.Refusal
+			}
+		case "function_call":
+			fc := outItem.AsFunctionCall()
+			args, err := parseJSONArgs(fc.Arguments)
+			if err != nil {
+				return Reply{}, fmt.Errorf("解析 Responses 工具参数失败: %w", err)
+			}
+			reply.Calls = append(reply.Calls, Call{
+				ID:   fc.CallID,
+				Name: fc.Name,
+				Args: args,
 			})
 		}
 	}
-	b["tools"] = tools
-	// 只在收到用户文本提问时强制调用；Anthropic 的 tool_result 虽然 role 也是 user，但 content 是切片，str(...) 会返回空串。
-	if c.RequireTool && len(history) > 0 {
-		last := history[len(history)-1]
-		if last["role"] == "user" && str(last["content"]) != "" {
-			switch c.Protocol {
-			case "chat":
-				b["tool_choice"] = Object{"type": "function", "function": Object{"name": "runtime_version"}}
-			case "responses":
-				b["tool_choice"] = Object{"type": "function", "name": "runtime_version"}
-			case "anthropic":
-				b["tool_choice"] = Object{"type": "tool", "name": "runtime_version"}
+	if err := validateCalls(reply.Calls); err != nil {
+		return Reply{}, err
+	}
+	return reply, nil
+}
+
+// -------------------- Anthropic Messages API --------------------
+
+func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParams {
+	messages := make([]anthropic.MessageParam, 0, len(history))
+	for _, item := range history {
+		if item["role"] == "user" {
+			if text, ok := item["content"].(string); ok {
+				messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
+				continue
+			}
+			if blocks, ok := item["content"].([]Object); ok {
+				contentBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+				for _, b := range blocks {
+					isErr, _ := b["is_error"].(bool)
+					contentBlocks = append(contentBlocks, anthropic.NewToolResultBlock(
+						str(b["tool_use_id"]),
+						str(b["content"]),
+						isErr,
+					))
+				}
+				messages = append(messages, anthropic.NewUserMessage(contentBlocks...))
+				continue
+			}
+		}
+		messages = append(messages, anthropicparam.Override[anthropic.MessageParam](item))
+	}
+
+	tools := make([]anthropic.ToolUnionParam, 0, len(allTools))
+	for _, def := range allTools {
+		inputSchema := anthropic.ToolInputSchemaParam{
+			Properties: def.Schema["properties"],
+		}
+		if req, ok := def.Schema["required"].([]string); ok {
+			inputSchema.Required = req
+		}
+		if addProps, exists := def.Schema["additionalProperties"]; exists {
+			inputSchema.ExtraFields = map[string]any{"additionalProperties": addProps}
+		}
+		tools = append(tools, anthropic.ToolUnionParam{
+			OfTool: &anthropic.ToolParam{
+				Name:        def.Name,
+				Description: anthropicparam.NewOpt(def.Description),
+				InputSchema: inputSchema,
+			},
+		})
+	}
+
+	params := anthropic.MessageNewParams{
+		Model:     anthropic.Model(c.Model),
+		MaxTokens: 2048,
+		System:    []anthropic.TextBlockParam{{Text: systemPrompt}},
+		Messages:  messages,
+		Tools:     tools,
+	}
+	if c.shouldForceTool(history) {
+		params.ToolChoice = anthropic.ToolChoiceParamOfTool("runtime_version")
+	}
+	return params
+}
+
+func (c Client) completeAnthropic(ctx context.Context, history []Object, emit Emit) (Reply, error) {
+	sdk := c.newAnthropicClient()
+	params := c.buildAnthropicParams(history)
+
+	if emit == nil {
+		msg, err := sdk.Messages.New(ctx, params)
+		if err != nil {
+			return Reply{}, classifySDKError("anthropic", err)
+		}
+		return parseAnthropicMessage(msg)
+	}
+
+	stream := sdk.Messages.NewStreaming(ctx, params)
+	defer func() { _ = stream.Close() }()
+
+	// Message.Accumulate 是 Anthropic 官方 SDK 提供的流式累加器，自动拼接文本、thinking 和 tool_use JSON。
+	var message anthropic.Message
+	for stream.Next() {
+		event := stream.Current()
+		if err := message.Accumulate(event); err != nil {
+			return Reply{}, fmt.Errorf("Anthropic 流式累计失败: %w", err)
+		}
+		switch ev := event.AsAny().(type) {
+		case anthropic.ContentBlockStartEvent:
+			if ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "" {
+				emit(ev.ContentBlock.Text)
+			}
+		case anthropic.ContentBlockDeltaEvent:
+			if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
+				emit(ev.Delta.Text)
 			}
 		}
 	}
-	return b
+	if err := stream.Err(); err != nil {
+		return Reply{}, classifySDKError("anthropic", err)
+	}
+	return parseAnthropicMessage(&message)
 }
 
-func (c Client) Complete(history []Object, emit Emit) (Reply, error) {
-	payload, err := json.Marshal(c.body(history, emit != nil))
+func parseAnthropicMessage(msg *anthropic.Message) (Reply, error) {
+	if msg == nil {
+		return Reply{}, errors.New("Anthropic 回复为空")
+	}
+	itemObj, err := structToObject(msg.ToParam())
 	if err != nil {
-		return Reply{}, err
+		return Reply{}, fmt.Errorf("转换 Anthropic 消息失败: %w", err)
 	}
-	req, err := http.NewRequest(http.MethodPost, c.URL, bytes.NewReader(payload))
-	if err != nil {
-		return Reply{}, err
+
+	reply := Reply{
+		Items: []Object{itemObj},
+		Usage: Usage{
+			InputTokens:  msg.Usage.InputTokens,
+			OutputTokens: msg.Usage.OutputTokens,
+			TotalTokens:  msg.Usage.InputTokens + msg.Usage.OutputTokens,
+		},
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if emit != nil {
-		req.Header.Set("Accept", "text/event-stream")
-	} else {
-		req.Header.Set("Accept", "application/json")
-	}
-	if c.Protocol == "anthropic" {
-		req.Header.Set("anthropic-version", "2023-06-01")
-		if c.Key != "" {
-			req.Header.Set("x-api-key", c.Key)
+	for _, block := range msg.Content {
+		switch block.Type {
+		case "text":
+			reply.Text += block.AsText().Text
+		case "tool_use":
+			tu := block.AsToolUse()
+			args, err := parseJSONArgs(string(tu.Input))
+			if err != nil {
+				return Reply{}, fmt.Errorf("解析 Anthropic 工具参数失败: %w", err)
+			}
+			reply.Calls = append(reply.Calls, Call{
+				ID:   tu.ID,
+				Name: tu.Name,
+				Args: args,
+			})
 		}
-	} else if c.Key != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Key)
 	}
-	res, err := httpClient.Do(req)
+	reason := msg.StopReason
+	if (len(reply.Calls) > 0 && reason != anthropic.StopReasonToolUse) ||
+		(len(reply.Calls) == 0 && reason != anthropic.StopReasonEndTurn && reason != anthropic.StopReasonStopSequence) {
+		return Reply{}, fmt.Errorf("Anthropic 回复不完整（stop_reason=%q）", reason)
+	}
+	if err := validateCalls(reply.Calls); err != nil {
+		return Reply{}, err
+	}
+	return reply, nil
+}
+
+// -------------------- 通用辅助与 SDK 错误分类 --------------------
+
+// classifySDKError 将官方 SDK 返回的错误分类为更友好的中文提示（对应 Java 中的异常类型分支）。
+func classifySDKError(protocol string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s 请求超时: %w", protocol, err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s 请求已取消: %w", protocol, err)
+	}
+	var oaErr *openai.Error
+	if errors.As(err, &oaErr) {
+		return fmt.Errorf("%s SDK 错误（%s，HTTP %d，type=%s）: %s",
+			protocol, classifyStatus(oaErr.StatusCode), oaErr.StatusCode, oaErr.Type, oaErr.Message)
+	}
+	var antErr *anthropic.Error
+	if errors.As(err, &antErr) {
+		return fmt.Errorf("%s SDK 错误（%s，HTTP %d，type=%s，request_id=%s）: %s",
+			protocol, classifyStatus(antErr.StatusCode), antErr.StatusCode, antErr.Type(), antErr.RequestID, antErr.Error())
+	}
+	return fmt.Errorf("%s 请求失败: %w", protocol, err)
+}
+
+func classifyStatus(code int) string {
+	switch {
+	case code == 401 || code == 403:
+		return "认证/权限失败"
+	case code == 429:
+		return "触发限流"
+	case code >= 500:
+		return "服务端错误"
+	case code >= 400:
+		return "请求参数错误"
+	default:
+		return "HTTP 异常"
+	}
+}
+
+func parseJSONArgs(raw string) (Object, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return Object{}, nil
+	}
+	var args Object
+	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+		return nil, err
+	}
+	if args == nil {
+		return Object{}, nil
+	}
+	return args, nil
+}
+
+func validateCalls(calls []Call) error {
+	for _, c := range calls {
+		if c.Name == "" || c.ID == "" || c.Args == nil {
+			return errors.New("工具调用不完整")
+		}
+	}
+	return nil
+}
+
+func structToObject(v any) (Object, error) {
+	raw, err := json.Marshal(v)
 	if err != nil {
-		return Reply{}, err
+		return nil, err
 	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return Reply{}, fmt.Errorf("模型请求失败 HTTP %d", res.StatusCode)
+	var obj Object
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
 	}
-	if emit != nil {
-		return readStream(c.Protocol, res.Body, emit)
-	}
-	var data Object
-	if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
-		return Reply{}, err
-	}
-	return parse(c.Protocol, data)
+	return obj, nil
 }
 
 // v.(string) 是类型断言。逗号后的 _ 忽略是否成功，缺少可选字段时得到空值。
@@ -176,101 +744,4 @@ func str(v any) string {
 func obj(v any) Object {
 	o, _ := v.(Object)
 	return o
-}
-
-func list(v any) []any {
-	arr, _ := v.([]any)
-	return arr
-}
-
-func choice(data Object) Object {
-	choices := list(data["choices"])
-	if len(choices) == 0 {
-		return nil
-	}
-	return obj(choices[0])
-}
-
-func parse(protocol string, d Object) (Reply, error) {
-	var r Reply
-	var reason string
-	switch protocol {
-	case "chat":
-		first := choice(d)
-		msg := obj(first["message"])
-		r.Items = []Object{msg}
-		r.Text = str(msg["content"])
-		reason = str(first["finish_reason"])
-		for _, entry := range list(msg["tool_calls"]) {
-			item := obj(entry)
-			fn := obj(item["function"])
-			call, err := functionCall(str(item["id"]), fn)
-			if err != nil {
-				return Reply{}, err
-			}
-			r.Calls = append(r.Calls, call)
-		}
-		if (len(r.Calls) > 0 && reason != "tool_calls") || (len(r.Calls) == 0 && reason != "stop") {
-			return Reply{}, errors.New("Chat 回复不完整")
-		}
-	case "responses":
-		if d["status"] != "completed" {
-			return Reply{}, errors.New("Responses 回复不完整")
-		}
-		for _, entry := range list(d["output"]) {
-			item := obj(entry)
-			r.Items = append(r.Items, item)
-			switch item["type"] {
-			case "message":
-				for _, p := range list(item["content"]) {
-					r.Text += str(obj(p)["text"]) + str(obj(p)["refusal"])
-				}
-			case "function_call":
-				call, err := functionCall(str(item["call_id"]), item)
-				if err != nil {
-					return Reply{}, err
-				}
-				r.Calls = append(r.Calls, call)
-			}
-		}
-	case "anthropic":
-		r.Items = []Object{{"role": "assistant", "content": d["content"]}}
-		for _, entry := range list(d["content"]) {
-			block := obj(entry)
-			switch block["type"] {
-			case "text":
-				r.Text += str(block["text"])
-			case "tool_use":
-				r.Calls = append(r.Calls, Call{
-					ID:   str(block["id"]),
-					Name: str(block["name"]),
-					Args: obj(block["input"]),
-				})
-			}
-		}
-		reason = str(d["stop_reason"])
-		if (len(r.Calls) > 0 && reason != "tool_use") || (len(r.Calls) == 0 && reason != "end_turn") {
-			return Reply{}, errors.New("Anthropic 回复不完整")
-		}
-	default:
-		return Reply{}, fmt.Errorf("不支持的协议: %s", protocol)
-	}
-	for _, c := range r.Calls {
-		if c.Name == "" || c.ID == "" || c.Args == nil {
-			return Reply{}, errors.New("工具调用不完整")
-		}
-	}
-	return r, nil
-}
-
-func functionCall(id string, fn Object) (Call, error) {
-	c := Call{ID: id, Name: str(fn["name"])}
-	raw := strings.TrimSpace(str(fn["arguments"]))
-	if raw == "" {
-		// 无参工具（如 runtime_version）部分模型会返回空字符串，视为 {}。
-		c.Args = Object{}
-		return c, nil
-	}
-	err := json.Unmarshal([]byte(raw), &c.Args)
-	return c, err
 }
