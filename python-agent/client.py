@@ -6,7 +6,8 @@ import os
 from typing import Any
 from urllib.request import BaseHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from agent import Call, DESCRIPTION, Reply, SCHEMA, SYSTEM, TextCallback
+from agent import Call, Reply, SYSTEM, TextCallback
+from tools import TOOL_SPECS
 
 PATHS = {"chat": "chat/completions", "responses": "responses", "anthropic": "messages"}
 
@@ -146,7 +147,7 @@ def parse(protocol: str, data: dict[str, Any]) -> Reply:
         calls: list[Call] = []
         for item in msg.get("tool_calls") or []:
             function = item["function"]
-            calls.append(Call(item["id"], function["name"], json.loads(function["arguments"])))
+            calls.append(Call(item["id"], function["name"], json.loads(function["arguments"] or "{}")))
         if choice.get("finish_reason") != ("tool_calls" if calls else "stop"):
             raise ValueError("Chat 回复不完整")
         reply = Reply(msg.get("content") or "", calls, [msg])
@@ -158,7 +159,7 @@ def parse(protocol: str, data: dict[str, Any]) -> Reply:
         text = ""
         for item in items:
             if item["type"] == "function_call":
-                calls.append(Call(item["call_id"], item["name"], json.loads(item["arguments"])))
+                calls.append(Call(item["call_id"], item["name"], json.loads(item["arguments"] or "{}")))
             elif item["type"] == "message":
                 for part in item["content"]:
                     text += part.get("text") or part.get("refusal", "")
@@ -228,28 +229,48 @@ class Client:
 
     def request_body(self, history: list[dict[str, Any]], stream: bool) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.model, "stream": stream}
-        tool: dict[str, Any] = {"name": "command", "description": DESCRIPTION}
         if self.protocol == "anthropic":
             body["system"] = SYSTEM
             body["messages"] = history
             body["max_tokens"] = 2048
-            body["tools"] = [{**tool, "input_schema": SCHEMA}]
+            body["tools"] = [
+                {"name": spec.name, "description": spec.description, "input_schema": spec.schema}
+                for spec in TOOL_SPECS
+            ]
         elif self.protocol == "responses":
             body["instructions"] = SYSTEM
             body["input"] = history
             body["store"] = False
             body["include"] = ["reasoning.encrypted_content"]
-            body["tools"] = [{**tool, "type": "function", "parameters": SCHEMA}]
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.schema,
+                }
+                for spec in TOOL_SPECS
+            ]
         else:
             body["messages"] = [{"role": "system", "content": SYSTEM}, *history]
-            body["tools"] = [{"type": "function", "function": {**tool, "parameters": SCHEMA}}]
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.schema,
+                    },
+                }
+                for spec in TOOL_SPECS
+            ]
         # 工具结果在 Anthropic 中也使用 user 角色，只有字符串才是用户的新提问。
         last = history[-1]
         if self.require_tool and last.get("role") == "user" and isinstance(last.get("content"), str):
             tool_choices: dict[str, dict[str, Any]] = {
-                "chat": {"type": "function", "function": {"name": "command"}},
-                "responses": {"type": "function", "name": "command"},
-                "anthropic": {"type": "tool", "name": "command"},
+                "chat": {"type": "function", "function": {"name": "runtime_version"}},
+                "responses": {"type": "function", "name": "runtime_version"},
+                "anthropic": {"type": "tool", "name": "runtime_version"},
             }
             body["tool_choice"] = tool_choices[self.protocol]
         return body
