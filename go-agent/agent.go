@@ -55,10 +55,11 @@ type Reply struct {
 type ApprovalDecision string
 
 const (
-	AllowOnce    ApprovalDecision = "allow_once"
-	AllowSession ApprovalDecision = "allow_session"
-	Deny         ApprovalDecision = "deny"
-	AutoReadOnly ApprovalDecision = "auto_read_only"
+	AllowOnce     ApprovalDecision = "allow_once"
+	AllowSession  ApprovalDecision = "allow_session"
+	Deny          ApprovalDecision = "deny"
+	AutoReadOnly  ApprovalDecision = "auto_read_only"
+	BlockedByHook ApprovalDecision = "blocked_by_hook"
 )
 
 // ApprovalRequest 封装一次需要审批的工具调用上下文，交给 Approver 决策。
@@ -104,11 +105,81 @@ type Agent struct {
 	MaxContextTokens int
 	CompactRatio     float64
 	KeepRecentTurns  int
+	EventBus         *EventBus
+	Hooks            *HookRegistry
+	Plugins          *PluginManager
 	history          []Object
 	sessionApproved  map[string]bool
 	usage            SessionUsage
 	compactions      int
 	createdAt        string
+}
+
+func (a *Agent) effectiveEventBus() *EventBus {
+	if a.EventBus != nil {
+		return a.EventBus
+	}
+	if a.Plugins != nil {
+		return a.Plugins.EventBus
+	}
+	return nil
+}
+
+func (a *Agent) emitEvent(evType EventType, step int, data map[string]any) {
+	bus := a.effectiveEventBus()
+	if bus == nil {
+		return
+	}
+	bus.Publish(AgentEvent{
+		Type:      evType,
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		SessionID: a.SessionID,
+		Step:      step,
+		Data:      data,
+	})
+}
+
+func (a *Agent) resolveTool(name string) (ToolDef, ToolExecutor, bool) {
+	if def, ok := findTool(name); ok {
+		return def, nil, true
+	}
+	if a.Plugins != nil {
+		if custom, ok := a.Plugins.FindCustomTool(name); ok {
+			return custom.Def, custom.Execute, true
+		}
+	}
+	return ToolDef{}, nil, false
+}
+
+func (a *Agent) runBeforeToolHooks(ctx ToolHookContext) (ToolHookContext, HookDecision) {
+	current := ctx
+	current.Args = cloneObject(ctx.Args)
+	if a.Plugins != nil && a.Plugins.Hooks != nil {
+		var decision HookDecision
+		current, decision = a.Plugins.Hooks.RunBeforeTool(current)
+		if decision.Block {
+			return current, decision
+		}
+	}
+	if a.Hooks != nil && (a.Plugins == nil || a.Hooks != a.Plugins.Hooks) {
+		var decision HookDecision
+		current, decision = a.Hooks.RunBeforeTool(current)
+		if decision.Block {
+			return current, decision
+		}
+	}
+	return current, AllowHook()
+}
+
+func (a *Agent) runAfterToolHooks(ctx ToolAfterContext) string {
+	current := ctx
+	if a.Plugins != nil && a.Plugins.Hooks != nil {
+		current.Output = a.Plugins.Hooks.RunAfterTool(current)
+	}
+	if a.Hooks != nil && (a.Plugins == nil || a.Hooks != a.Plugins.Hooks) {
+		current.Output = a.Hooks.RunAfterTool(current)
+	}
+	return current.Output
 }
 
 // Usage 返回当前会话累计的请求次数、Token 用量与总耗时。
@@ -286,6 +357,15 @@ func (a *Agent) Compact() (CompactionResult, error) {
 	}
 	a.history = compacted
 	a.compactions++
+	a.emitEvent(EventCompaction, 0, Object{
+		"before_messages":  res.BeforeMessages,
+		"after_messages":   res.AfterMessages,
+		"before_tokens":    res.BeforeTokens,
+		"after_tokens":     res.AfterTokens,
+		"summarized_turns": res.SummarizedTurns,
+		"used_fallback":    res.UsedFallback,
+		"auto":             false,
+	})
 	if a.SessionStore != nil {
 		if _, err := a.SaveSession(); err != nil {
 			return res, err
@@ -306,10 +386,28 @@ func (a *Agent) recordUsage(reply Reply) {
 	a.usage.TotalLatencyMs += reply.DurationMs
 }
 
-func (a *Agent) Send(question string, emit Emit) (string, error) {
+func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr error) {
 	if strings.TrimSpace(question) == "" {
 		return "", errors.New("问题不能为空")
 	}
+	turnStart := time.Now()
+	lastStep := 0
+	a.emitEvent(EventTurnStart, 0, Object{
+		"question": truncateRunes(question, 200),
+	})
+	// defer 保证无论本轮成功还是失败，都会成对发布 turn_end 生命周期事件。
+	defer func() {
+		data := Object{
+			"success":      finalErr == nil,
+			"reply_length": len(finalText),
+			"duration_ms":  time.Since(turnStart).Milliseconds(),
+		}
+		if finalErr != nil {
+			data["error"] = finalErr.Error()
+		}
+		a.emitEvent(EventTurnEnd, lastStep, data)
+	}()
+
 	// 复制已提交的历史，确保本轮失败时不会污染 a.history 与磁盘上的会话文件。
 	pending := slices.Clone(a.history)
 	pending = append(pending, Object{"role": "user", "content": question})
@@ -319,16 +417,48 @@ func (a *Agent) Send(question string, emit Emit) (string, error) {
 		if res.Compacted {
 			pending = compacted
 			pendingCompactions = 1
+			a.emitEvent(EventCompaction, 0, Object{
+				"before_messages":  res.BeforeMessages,
+				"after_messages":   res.AfterMessages,
+				"before_tokens":    res.BeforeTokens,
+				"after_tokens":     res.AfterTokens,
+				"summarized_turns": res.SummarizedTurns,
+				"used_fallback":    res.UsedFallback,
+				"auto":             true,
+			})
 		}
 	}
 	// Go 1.22 起支持 range 整数，等价于 Java 的 for (int step = 0; step < maxSteps; step++)。
 	for step := range maxSteps {
+		stepNum := step + 1
+		lastStep = stepNum
+		a.emitEvent(EventLLMRequest, stepNum, Object{
+			"protocol":      a.Protocol,
+			"model":         a.Model,
+			"message_count": len(pending),
+			"streaming":     emit != nil,
+		})
 		// Go 用第二个返回值报告错误，对应 Java 中需要处理的异常。
 		reply, err := a.Complete(pending, emit)
 		if err != nil {
+			a.emitEvent(EventLLMResponse, stepNum, Object{
+				"error": err.Error(),
+			})
 			return "", err
 		}
 		a.recordUsage(reply)
+		totalTok := reply.Usage.TotalTokens
+		if totalTok == 0 && (reply.Usage.InputTokens > 0 || reply.Usage.OutputTokens > 0) {
+			totalTok = reply.Usage.InputTokens + reply.Usage.OutputTokens
+		}
+		a.emitEvent(EventLLMResponse, stepNum, Object{
+			"text_length":   len(reply.Text),
+			"tool_calls":    len(reply.Calls),
+			"input_tokens":  reply.Usage.InputTokens,
+			"output_tokens": reply.Usage.OutputTokens,
+			"total_tokens":  totalTok,
+			"duration_ms":   reply.DurationMs,
+		})
 		// 切片后的 ... 表示把元素逐个展开传给 append，类似 Java 的 addAll。
 		pending = append(pending, reply.Items...)
 		if len(reply.Calls) == 0 {
@@ -348,7 +478,7 @@ func (a *Agent) Send(question string, emit Emit) (string, error) {
 			// 已到最后一步，不再执行无后续模型可消费的工具调用。
 			break
 		}
-		pending = append(pending, a.toolResults(reply.Calls)...)
+		pending = append(pending, a.toolResults(reply.Calls, stepNum)...)
 	}
 	return "", fmt.Errorf("已达到 %d 次模型调用上限", maxSteps)
 }
@@ -359,13 +489,29 @@ func (a *Agent) emitAudit(event AuditEvent) {
 	}
 }
 
-// executeWithApproval 先做风险与审批检查，再在工作目录沙箱内执行工具，并记录结构化审计事件。
+// executeWithApproval 兼容单测直接调用，按完整 Hook -> 审批 -> 执行 -> 后置 Hook 流程执行单个工具。
 func (a *Agent) executeWithApproval(call Call) (string, bool) {
+	return a.executeToolCall(call, 0)
+}
+
+// executeToolCall 按固定顺序执行单次工具调用：
+// 1. 发布 tool_before 事件；
+// 2. 串行执行 beforeTool Hooks（拦截则跳过审批与执行，写入 blocked_by_hook 审计并发布 tool_after）；
+// 3. 风险审批与工具执行（同时支持内置工具与插件自定义工具）；
+// 4. 串行执行 afterTool Hooks（脱敏/转换输出）；
+// 5. 写入审计日志并发布 tool_after 事件。
+func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 	summary := summarizeCall(call)
 	timestamp := time.Now().UTC().Format(time.RFC3339Nano)
 
-	def, ok := findTool(call.Name)
+	def, customExec, ok := a.resolveTool(call.Name)
 	if !ok {
+		a.emitEvent(EventToolBefore, step, Object{
+			"tool_name": call.Name,
+			"call_id":   call.ID,
+			"risk":      "",
+			"summary":   summary,
+		})
 		a.emitAudit(AuditEvent{
 			Timestamp:  timestamp,
 			ToolName:   call.Name,
@@ -374,9 +520,68 @@ func (a *Agent) executeWithApproval(call Call) (string, bool) {
 			Error:      true,
 			Summary:    summary,
 		})
-		return "未知工具: " + call.Name, true
+		msg := "未知工具: " + call.Name
+		a.emitEvent(EventToolAfter, step, Object{
+			"tool_name":     call.Name,
+			"call_id":       call.ID,
+			"decision":      string(Deny),
+			"error":         true,
+			"duration_ms":   int64(0),
+			"output_length": len(msg),
+		})
+		return msg, true
 	}
 
+	// 1. 发布 tool_before 生命周期事件
+	a.emitEvent(EventToolBefore, step, Object{
+		"tool_name": call.Name,
+		"call_id":   call.ID,
+		"risk":      string(def.Risk),
+		"summary":   summary,
+	})
+
+	// 2. 串行运行 beforeTool Hooks（在审批与执行之前）
+	hookCtx := ToolHookContext{
+		SessionID: a.SessionID,
+		Step:      step,
+		ToolName:  call.Name,
+		Risk:      def.Risk,
+		Args:      call.Args,
+	}
+	updatedCtx, hookDecision := a.runBeforeToolHooks(hookCtx)
+	if hookDecision.Block {
+		reason := strings.TrimSpace(hookDecision.Reason)
+		if reason == "" {
+			reason = "被 Hook 拦截"
+		}
+		a.emitAudit(AuditEvent{
+			Timestamp:  timestamp,
+			ToolName:   call.Name,
+			Risk:       def.Risk,
+			Decision:   BlockedByHook,
+			DurationMs: 0,
+			Error:      true,
+			Summary:    summary,
+		})
+		msg := "Hook 拦截了本次工具调用（" + call.Name + "）：" + reason
+		a.emitEvent(EventToolAfter, step, Object{
+			"tool_name":     call.Name,
+			"call_id":       call.ID,
+			"risk":          string(def.Risk),
+			"decision":      string(BlockedByHook),
+			"error":         true,
+			"duration_ms":   int64(0),
+			"output_length": len(msg),
+			"reason":        reason,
+		})
+		return msg, true
+	}
+	if updatedCtx.Args != nil {
+		call.Args = updatedCtx.Args
+		summary = summarizeCall(call)
+	}
+
+	// 3. 风险审批检查
 	decision := AutoReadOnly
 	if def.Risk != RiskReadOnly {
 		if a.sessionApproved[call.Name] {
@@ -411,29 +616,71 @@ func (a *Agent) executeWithApproval(call Call) (string, bool) {
 					Error:      true,
 					Summary:    summary,
 				})
-				return "用户拒绝了本次工具调用（" + call.Name + "）", true
+				msg := "用户拒绝了本次工具调用（" + call.Name + "）"
+				a.emitEvent(EventToolAfter, step, Object{
+					"tool_name":     call.Name,
+					"call_id":       call.ID,
+					"risk":          string(def.Risk),
+					"decision":      string(Deny),
+					"error":         true,
+					"duration_ms":   int64(0),
+					"output_length": len(msg),
+				})
+				return msg, true
 			}
 		}
 	}
 
+	// 4. 执行工具（支持内置工具与插件自定义工具）
 	start := time.Now()
-	text, failed := executeTool(a.WorkspaceRoot, call)
+	var (
+		text   string
+		failed bool
+	)
+	if customExec != nil {
+		text, failed = customExec(a.WorkspaceRoot, call.Args)
+	} else {
+		text, failed = executeTool(a.WorkspaceRoot, call)
+	}
+	durationMs := time.Since(start).Milliseconds()
+
+	// 5. 串行运行 afterTool Hooks（例如密钥脱敏、输出清洗）
+	text = a.runAfterToolHooks(ToolAfterContext{
+		SessionID:  a.SessionID,
+		Step:       step,
+		ToolName:   call.Name,
+		Risk:       def.Risk,
+		Args:       call.Args,
+		Output:     text,
+		Error:      failed,
+		DurationMs: durationMs,
+	})
+
 	a.emitAudit(AuditEvent{
 		Timestamp:  timestamp,
 		ToolName:   call.Name,
 		Risk:       def.Risk,
 		Decision:   decision,
-		DurationMs: time.Since(start).Milliseconds(),
+		DurationMs: durationMs,
 		Error:      failed,
 		Summary:    summary,
+	})
+	a.emitEvent(EventToolAfter, step, Object{
+		"tool_name":     call.Name,
+		"call_id":       call.ID,
+		"risk":          string(def.Risk),
+		"decision":      string(decision),
+		"error":         failed,
+		"duration_ms":   durationMs,
+		"output_length": len(text),
 	})
 	return text, failed
 }
 
-func (a *Agent) toolResults(calls []Call) []Object {
+func (a *Agent) toolResults(calls []Call, step int) []Object {
 	var items []Object
 	for _, call := range calls {
-		text, failed := a.executeWithApproval(call)
+		text, failed := a.executeToolCall(call, step)
 		switch a.Protocol {
 		case "chat":
 			items = append(items, Object{"role": "tool", "tool_call_id": call.ID, "content": text})

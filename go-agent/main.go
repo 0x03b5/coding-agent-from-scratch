@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-// runDemo 在临时目录中运行离线演示（无需 API Key），展示第四阶段完整闭环：
-// 1. 多轮工具调用与审批（只读自动放行、write_file 允许、edit_file 拒绝）；
-// 2. 自动持久化会话到磁盘（SessionStore 原子写入 JSON）；
-// 3. 新建 Agent 实例从磁盘恢复会话（--resume / LoadSession）并继续对话；
-// 4. 上下文压缩（Compact）与 Token 预算监控（/usage）+ 结构化审计日志汇总。
+// runDemo 在临时目录中运行离线演示（无需 API Key），展示第五阶段完整闭环：
+// 1. 内置插件（SafetyGuardPlugin + SecretRedactorPlugin）与 EventBus 生命周期事件总线；
+// 2. read_file 返回包含模拟密钥 sk-demo-... 的文本时，SecretRedactorPlugin 在送给模型前自动脱敏为 [REDACTED]；
+// 3. write_file 经审批执行；高危命令 shell("rm -rf /") 在审批与执行之前即被 SafetyGuardPlugin 拦截（blocked_by_hook）；
+// 4. Session 自动持久化 -> 新建 Agent 实例恢复 -> 上下文压缩 -> 展示 /plugins、/usage、事件时间线与审计日志。
 func runDemo() error {
 	tmpDir, err := os.MkdirTemp("", "go-agent-demo-*")
 	if err != nil {
@@ -25,20 +25,27 @@ func runDemo() error {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	samplePath := filepath.Join(tmpDir, "hello.txt")
-	if err := os.WriteFile(samplePath, []byte("Hello from stage-4-session-context!\n欢迎学习会话持久化、上下文压缩与 Token 预算监控。\n"), 0o644); err != nil {
+	sampleContent := "Hello from stage-5-events-hooks!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n欢迎学习事件总线、插件机制与 Hook 拦截。\n"
+	if err := os.WriteFile(samplePath, []byte(sampleContent), 0o644); err != nil {
 		return err
 	}
+
+	eventBus := NewEventBus()
+	hookRegistry := NewHookRegistry()
+	pluginManager := NewPluginManager(eventBus, hookRegistry)
+	pluginManager.Register(SafetyGuardPlugin{})
+	pluginManager.Register(SecretRedactorPlugin{})
 
 	step := 0
 	mockComplete := func(history []Object, _ Emit) (Reply, error) {
 		lastUser := str(history[len(history)-1]["content"])
 		// 压缩摘要请求走纯文本总结分支
 		if len(history) == 1 && strings.Contains(lastUser, "压缩为简洁的中文摘要") {
-			summary := "已完成目录查看并读取 hello.txt；经用户审批创建 notes.txt；尝试 edit_file 被用户拒绝并保留原文件；恢复会话后继续回答了状态确认。"
+			summary := "已读取 hello.txt（敏感密钥已由 secret-redactor 脱敏）；经审批写入 notes.txt；高危命令 rm -rf / 被 safety-guard 提前拦截；随后恢复会话并确认状态完整。"
 			return Reply{
 				Text:       summary,
 				Items:      []Object{{"role": "assistant", "content": summary}},
-				Usage:      Usage{InputTokens: 160, OutputTokens: 45, TotalTokens: 205},
+				Usage:      Usage{InputTokens: 165, OutputTokens: 48, TotalTokens: 213},
 				DurationMs: 14,
 			}, nil
 		}
@@ -57,44 +64,46 @@ func runDemo() error {
 				DurationMs: 18,
 			}, nil
 		case 2:
-			text := "已查看工作目录并读取 hello.txt。"
+			readOut := str(history[len(history)-1]["content"])
+			text := fmt.Sprintf("已读取 hello.txt，密钥脱敏校验：包含 [REDACTED]=%v，原始 sk-demo 泄露=%v。",
+				strings.Contains(readOut, "[REDACTED]"), strings.Contains(readOut, "sk-demo-"))
 			return Reply{
 				Text:       text,
 				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 160, OutputTokens: 28, TotalTokens: 188},
+				Usage:      Usage{InputTokens: 165, OutputTokens: 32, TotalTokens: 197},
 				DurationMs: 16,
 			}, nil
 		case 3:
 			call := Call{
 				ID:   "demo-3",
 				Name: "write_file",
-				Args: Object{"path": "notes.txt", "content": "stage-4 会话持久化测试\n第二行内容\n"},
+				Args: Object{"path": "notes.txt", "content": "stage-5 事件总线与插件机制演示\n第二行内容\n"},
 			}
 			return Reply{
 				Calls:      []Call{call},
 				Items:      []Object{{"role": "assistant", "content": "写入 notes.txt"}},
-				Usage:      Usage{InputTokens: 190, OutputTokens: 40, TotalTokens: 230},
+				Usage:      Usage{InputTokens: 195, OutputTokens: 40, TotalTokens: 235},
 				DurationMs: 20,
 			}, nil
 		case 4:
 			call := Call{
 				ID:   "demo-4",
-				Name: "edit_file",
-				Args: Object{"path": "notes.txt", "old_text": "持久化测试", "new_text": "已被修改"},
+				Name: "shell",
+				Args: Object{"command": "rm -rf /"},
 			}
 			return Reply{
 				Calls:      []Call{call},
-				Items:      []Object{{"role": "assistant", "content": "尝试编辑 notes.txt"}},
-				Usage:      Usage{InputTokens: 215, OutputTokens: 38, TotalTokens: 253},
+				Items:      []Object{{"role": "assistant", "content": "尝试执行危险命令 rm -rf /"}},
+				Usage:      Usage{InputTokens: 220, OutputTokens: 38, TotalTokens: 258},
 				DurationMs: 19,
 			}, nil
 		case 5:
 			lastResult := str(history[len(history)-1]["content"])
-			text := fmt.Sprintf("经审批写入了 notes.txt；随后 edit_file 收到「%s」，已保留原文件不变。", lastResult)
+			text := fmt.Sprintf("经审批写入了 notes.txt；随后危险 shell 调用收到「%s」，系统安全未受影响。", lastResult)
 			return Reply{
 				Text:       text,
 				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 240, OutputTokens: 48, TotalTokens: 288},
+				Usage:      Usage{InputTokens: 245, OutputTokens: 50, TotalTokens: 295},
 				DurationMs: 21,
 			}, nil
 		default:
@@ -102,7 +111,7 @@ func runDemo() error {
 			return Reply{
 				Text:       text,
 				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 260, OutputTokens: 36, TotalTokens: 296},
+				Usage:      Usage{InputTokens: 265, OutputTokens: 36, TotalTokens: 301},
 				DurationMs: 17,
 			}, nil
 		}
@@ -124,7 +133,7 @@ func runDemo() error {
 	}
 
 	store := NewSessionStore(DefaultSessionDir(tmpDir))
-	sessionID := "demo-stage4"
+	sessionID := "demo-stage5"
 
 	fmt.Printf("离线演示工作目录（退出自动清理）：%s\n", tmpDir)
 	firstAgent := Agent{
@@ -138,15 +147,18 @@ func runDemo() error {
 		SessionStore:     store,
 		MaxContextTokens: 4000,
 		KeepRecentTurns:  1,
+		EventBus:         eventBus,
+		Hooks:            hookRegistry,
+		Plugins:          pluginManager,
 	}
 
-	ans1, err := firstAgent.Send("第 1 轮：请查看目录并读取 hello.txt", nil)
+	ans1, err := firstAgent.Send("第 1 轮：请查看目录并读取 hello.txt（演示 secret-redactor 脱敏）", nil)
 	if err != nil {
 		return err
 	}
 	fmt.Println("离线演示 · 第 1 轮：", ans1)
 
-	ans2, err := firstAgent.Send("第 2 轮：请写入 notes.txt 并尝试编辑它", nil)
+	ans2, err := firstAgent.Send("第 2 轮：请写入 notes.txt 并尝试执行 rm -rf /（演示 safety-guard 拦截）", nil)
 	if err != nil {
 		return err
 	}
@@ -169,6 +181,9 @@ func runDemo() error {
 		SessionStore:     store,
 		MaxContextTokens: 4000,
 		KeepRecentTurns:  1,
+		EventBus:         eventBus,
+		Hooks:            hookRegistry,
+		Plugins:          pluginManager,
 	}
 	rec, err := resumedAgent.LoadSession(sessionID)
 	if err != nil {
@@ -189,13 +204,48 @@ func runDemo() error {
 	fmt.Printf("上下文压缩结果：消息 %d -> %d 条 | 估算 Token ~%d -> ~%d | 已压缩旧轮次 %d 轮\n",
 		compRes.BeforeMessages, compRes.AfterMessages, compRes.BeforeTokens, compRes.AfterTokens, compRes.SummarizedTurns)
 
+	printPlugins(pluginManager)
 	printUsage(&resumedAgent)
+	printEvents(eventBus, 50)
 	fmt.Printf("审计记录：共 %d 条\n", len(auditEvents))
 	for _, ev := range auditEvents {
 		fmt.Printf("  - [%s] tool=%s risk=%s decision=%s err=%v duration=%dms (%s)\n",
 			ev.Timestamp, ev.ToolName, ev.Risk, ev.Decision, ev.Error, ev.DurationMs, ev.Summary)
 	}
 	return nil
+}
+
+func printPlugins(pm *PluginManager) {
+	if pm == nil {
+		fmt.Println("未启用插件管理器。")
+		return
+	}
+	plugins := pm.Plugins()
+	customTools := pm.CustomTools()
+	fmt.Printf("已加载插件（共 %d 个 | 自定义工具 %d 个 | Hooks: before=%d, after=%d）：\n",
+		len(plugins), len(customTools), pm.Hooks.BeforeToolCount(), pm.Hooks.AfterToolCount())
+	for _, p := range plugins {
+		fmt.Printf("  - %s: %s\n", p.Name, p.Description)
+	}
+	for _, ct := range customTools {
+		fmt.Printf("  * 自定义工具 %s %s: %s\n", ct.Def.Name, ct.Def.Risk.Label(), ct.Def.Description)
+	}
+}
+
+func printEvents(bus *EventBus, limit int) {
+	if bus == nil {
+		fmt.Println("未启用事件总线。")
+		return
+	}
+	events := bus.RecentEvents(limit)
+	if len(events) == 0 {
+		fmt.Println("暂无已记录的生命周期事件。")
+		return
+	}
+	fmt.Printf("最近生命周期事件（共 %d 条）：\n", len(events))
+	for _, ev := range events {
+		fmt.Println(" ", formatEventLine(ev))
+	}
 }
 
 func printUsage(agent *Agent) {
@@ -251,12 +301,15 @@ type cliOptions struct {
 	noStream         bool
 	autoApprove      bool
 	resume           bool
+	traceEvents      bool
+	noDefaultPlugins bool
 	showHelp         bool
 	workspace        string
 	baseURL          string
 	model            string
 	sessionID        string
 	sessionDir       string
+	hooksPath        string
 	timeoutSec       int
 	maxRetries       int
 	maxContextTokens int
@@ -264,7 +317,7 @@ type cliOptions struct {
 	words            []string
 }
 
-const usageLine = "go run . [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
+const usageLine = "go run . [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--hooks <file>] [--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
 
 func parseCLIArgs(args []string) (cliOptions, error) {
 	opts := cliOptions{
@@ -287,6 +340,18 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 			opts.autoApprove = true
 		case arg == "--resume":
 			opts.resume = true
+		case arg == "--trace-events":
+			opts.traceEvents = true
+		case arg == "--no-default-plugins":
+			opts.noDefaultPlugins = true
+		case arg == "--hooks":
+			if i+1 >= len(args) {
+				return cliOptions{}, errors.New("--hooks 需要提供 Hook 配置文件路径")
+			}
+			i++
+			opts.hooksPath = args[i]
+		case strings.HasPrefix(arg, "--hooks="):
+			opts.hooksPath = strings.TrimPrefix(arg, "--hooks=")
 		case arg == "--base-url":
 			if i+1 >= len(args) {
 				return cliOptions{}, errors.New("--base-url 需要提供服务地址")
@@ -508,6 +573,25 @@ func run(args []string) error {
 		approver = newInteractiveApprover(scanner)
 	}
 
+	eventBus := NewEventBus()
+	hookRegistry := NewHookRegistry()
+	pluginManager := NewPluginManager(eventBus, hookRegistry)
+	if !opts.noDefaultPlugins {
+		pluginManager.Register(SafetyGuardPlugin{})
+		pluginManager.Register(SecretRedactorPlugin{})
+	}
+	if opts.traceEvents {
+		pluginManager.Register(ConsoleTracerPlugin{Writer: os.Stderr})
+	}
+	loadedHooksPath, hooksCount, err := LoadAndRegisterShellHooks(hookRegistry, realWorkspace, opts.hooksPath)
+	if err != nil {
+		return err
+	}
+	if loadedHooksPath != "" {
+		fmt.Printf("已加载外部 Shell Hooks：%s（共 %d 条规则）\n", loadedHooksPath, hooksCount)
+	}
+	client.ExtraTools = pluginManager.ExtraToolDefs()
+
 	agent := Agent{
 		Protocol:         protocol,
 		Model:            client.Model,
@@ -518,6 +602,9 @@ func run(args []string) error {
 		SessionID:        sessionID,
 		SessionStore:     store,
 		MaxContextTokens: opts.maxContextTokens,
+		EventBus:         eventBus,
+		Hooks:            hookRegistry,
+		Plugins:          pluginManager,
 	}
 	if loadedSession != nil {
 		agent.ApplySession(*loadedSession)
@@ -546,7 +633,7 @@ func run(args []string) error {
 		}
 	}
 	fmt.Printf("多轮对话（%s，模型：%s，会话：%s，工作目录：%s）\n", protocol, client.Model, agent.SessionID, realWorkspace)
-	fmt.Println("命令：/usage 用量与预算 | /compact 压缩上下文 | /save 保存 | /sessions 列表 | /load <id> 加载 | /reset 重置 | /exit 退出")
+	fmt.Println("命令：/usage 用量与预算 | /plugins 插件与Hook | /events 事件时间线 | /compact 压缩上下文 | /save 保存 | /sessions 列表 | /load <id> 加载 | /reset 重置 | /exit 退出")
 	for {
 		fmt.Print("你> ")
 		if !scanner.Scan() {
@@ -558,6 +645,10 @@ func run(args []string) error {
 			return nil
 		case line == "/usage":
 			printUsage(&agent)
+		case line == "/plugins":
+			printPlugins(pluginManager)
+		case line == "/events":
+			printEvents(eventBus, 50)
 		case line == "/sessions":
 			printSessionList(store, agent.SessionID)
 		case line == "/save":

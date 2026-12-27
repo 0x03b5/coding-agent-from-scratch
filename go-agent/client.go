@@ -37,6 +37,18 @@ type Client struct {
 	Timeout     time.Duration
 	MaxRetries  int
 	RequireTool bool
+	ExtraTools  []ToolDef
+}
+
+// effectiveTools 返回内置工具与插件动态注册的自定义工具合并列表，统一发送给三种协议。
+func (c Client) effectiveTools() []ToolDef {
+	if len(c.ExtraTools) == 0 {
+		return allTools
+	}
+	merged := make([]ToolDef, 0, len(allTools)+len(c.ExtraTools))
+	merged = append(merged, allTools...)
+	merged = append(merged, c.ExtraTools...)
+	return merged
 }
 
 // configure 按协议与运行模式（本机预设/自定义本地模型或云端环境变量）初始化官方 SDK 客户端配置。
@@ -247,8 +259,9 @@ func (c Client) buildChatParams(history []Object, streaming bool) openai.ChatCom
 		}
 	}
 
-	tools := make([]openai.ChatCompletionToolUnionParam, 0, len(allTools))
-	for _, def := range allTools {
+	toolDefs := c.effectiveTools()
+	tools := make([]openai.ChatCompletionToolUnionParam, 0, len(toolDefs))
+	for _, def := range toolDefs {
 		tools = append(tools, openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
 			Name:        def.Name,
 			Description: openaiparam.NewOpt(def.Description),
@@ -407,8 +420,9 @@ func (c Client) buildResponsesParams(history []Object) responses.ResponseNewPara
 		}
 	}
 
-	tools := make([]responses.ToolUnionParam, 0, len(allTools))
-	for _, def := range allTools {
+	toolDefs := c.effectiveTools()
+	tools := make([]responses.ToolUnionParam, 0, len(toolDefs))
+	for _, def := range toolDefs {
 		tool := responses.ToolParamOfFunction(def.Name, def.Schema, false)
 		tool.OfFunction.Description = openaiparam.NewOpt(def.Description)
 		tools = append(tools, tool)
@@ -559,13 +573,22 @@ func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParam
 		messages = append(messages, anthropicparam.Override[anthropic.MessageParam](item))
 	}
 
-	tools := make([]anthropic.ToolUnionParam, 0, len(allTools))
-	for _, def := range allTools {
+	toolDefs := c.effectiveTools()
+	tools := make([]anthropic.ToolUnionParam, 0, len(toolDefs))
+	for _, def := range toolDefs {
 		inputSchema := anthropic.ToolInputSchemaParam{
 			Properties: def.Schema["properties"],
 		}
 		if req, ok := def.Schema["required"].([]string); ok {
 			inputSchema.Required = req
+		} else if rawReq, ok := def.Schema["required"].([]any); ok {
+			reqs := make([]string, 0, len(rawReq))
+			for _, item := range rawReq {
+				if s, ok := item.(string); ok {
+					reqs = append(reqs, s)
+				}
+			}
+			inputSchema.Required = reqs
 		}
 		if addProps, exists := def.Schema["additionalProperties"]; exists {
 			inputSchema.ExtraFields = map[string]any{"additionalProperties": addProps}
