@@ -1,35 +1,34 @@
 # TypeScript · Node.js 24+ Coding Agent
 
-> **当前分支：`main`（指向 `prod-sdk`，接近生产环境：官方 SDK + 可观测性与审计）**
+> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> **4 阶段分支演进路线**：`stage-1-basic-loop`（单协议基础循环） → `stage-2-multi-protocol`（手写 HTTP/SSE 多协议） → `stage-3-tools-approval`（文件/Shell 工具、工作区沙箱与权限审批） → `prod-sdk` / `main`（官方 SDK + 可观测性与审计）。
+> **分支演进路线**：`stage-1-basic-loop`（单协议基础循环） → `stage-2-multi-protocol`（手写 HTTP/SSE 多协议） → `stage-3-tools-approval`（文件/Shell 工具、工作区沙箱与权限审批） → `prod-sdk` / `main`（官方 SDK + 可观测性与审计） → `stage-4-session-context`（Session 持久化、上下文压缩与 Token 预算监控）。
 >
-> **与上一阶段（`stage-3-tools-approval`）的区别与强化点**：
-> - 用官方 `openai` 与 `@anthropic-ai/sdk` TypeScript SDK 替换了手写 `fetch` 与 SSE 生成器分帧解析，同时完整保留 Chat Completions、Responses、Anthropic Messages 三种协议及全部 6 个工作区沙箱工具与审批机制。
-> - 接入官方 SDK 内置超时与自动重试机制（`--timeout <seconds>` 默认 120s、`--max-retries <n>` 默认 3），并将 `OpenAI.APIError` / `Anthropic.APIError` 统一格式化为易读错误。
-> - 新增生产级可观测性：Token 用量与耗时统计（`Usage` / `SessionUsage` 与交互命令 `/usage`），以及结构化 JSONL 工具审计日志（`AuditEvent` / `--audit-log <file>`）。
-> - 支持通过 `--base-url` / `--model` 或 `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` 灵活替换本地推理服务与模型，同时保留 Splash 开箱即用默认预设。
+> **与上一阶段（`prod-sdk` / `main`）的区别与强化点**：
+> - **Session 持久化（`session.ts`）**：新增 `SessionStore` 与 `SessionRecord`（schema `version: 1`），以格式化 JSON 存放在 `<workspaceRoot>/.agent/sessions/<sessionId>.json`（可通过 `--session-dir` 覆盖）；采用同目录临时文件 + 原子 `rename` 落盘、严格 `sessionId` 正则校验防路径遍历；每轮成功后自动保存，失败回合完整回滚且不覆盖磁盘文件。
+> - **上下文预算监控与回合安全压缩（`context.ts`）**：内置零依赖确定性估算器 `estimateTokens(history)` 与上下文预算统计（默认 `maxContextTokens = 32000`，`75%` 阈值自动触发压缩，保留最近 `keepRecentTurns = 2` 轮原文）；按真实用户文本消息划分原子回合，跨 `chat` / `responses` / `anthropic` 三种协议绝不拆分 `tool_call` 与 `tool_result`。
+> - **两级摘要降级**：优先调用当前模型生成简洁中文摘要，若摘要请求异常、返回空文本或误触发工具调用，自动降级为确定性抽取式摘要，确保压缩永不中断会话。
+> - **增强 CLI 与 REPL（`main.ts`）**：新增 `--session <id>`、`--session-dir <dir>`、`--resume`、`--max-context-tokens <n>` 参数，以及 `/sessions`、`/save`、`/load <id>`（切换时清空会话级工具授权）、`/compact` 命令，并升级 `/usage` 展示 `sessionId`、上下文估算占比与压缩次数。
 
-独立命令行示例，基于 **Node.js 24+** 原生 TypeScript 执行与官方 `openai` / `@anthropic-ai/sdk` SDK。以下命令都在本模块目录运行。
+独立命令行示例，基于 **Node.js 24+** 原生 TypeScript 执行与官方 `openai` / `@anthropic-ai/sdk` SDK（零新增第三方依赖）。以下命令都在本模块目录运行。
 
 > **运行环境与平台说明**：
 > - 需要 **Node.js 24+**（利用原生 TypeScript 语法剥离直接执行 `.ts` 文件）。
 > - `shell` 工具底层通过 `sh -c` 执行命令，原生适用于 **macOS / Linux**；在 **Windows** 上请通过 **WSL** 或 **Git Bash** 运行。
 
-## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
+## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
 
-- **官方 SDK 替代手写传输层（`client.ts`）**：
-  - `chat`：使用 `OpenAI` 官方 SDK `chat.completions.create`（流式启用 `stream_options: { include_usage: true }` 获取 Token 用量）。
-  - `responses`：使用 `OpenAI` 官方 SDK `responses.create`（支持流式与非流式事件）。
-  - `anthropic`：使用 `Anthropic` 官方 SDK `messages.create` 与 `messages.stream`（通过 `stream.on('text', ...)` 实时输出并由 `await stream.finalMessage()` 汇总结果）。
-  - 删除手写 `events` / `chatStream` / `responsesStream` / `anthropicStream` SSE 分帧代码，减少协议边界维护成本，同时保留本地 Splash 自定义 `baseURL` 联调支持。
-- **生产级可靠性与可观测性（`agent.ts` / `main.ts`）**：
-  - **超时与重试**：新增 `--timeout <seconds>`（默认 `120`）与 `--max-retries <n>`（默认 `3`），直接注入官方 SDK 客户端构造参数。
-  - **Token 用量与延迟追踪**：`Reply` 携带 `usage` 与 `durationMs`，`Agent` 维护 `SessionUsage`（请求数、输入/输出/总计 Token、累计耗时），支持交互命令 `/usage` 查看，`/reset` 时清零。
-  - **结构化审计日志**：新增 `AuditEvent` 与 `createJsonlAuditLogger`（CLI 参数 `--audit-log <file>`），每次工具调用（自动放行、审批通过、拒绝或失败）都会以 JSONL 落盘。
-  - **统一 SDK 错误提示**：识别 `OpenAI.APIError` 与 `Anthropic.APIError`，输出 HTTP 状态码、错误类型与可读信息并保留 `cause`。
-- **完整保留 Stage 3 全部安全边界**：
-  - 全部 6 个统一工具（`runtime_version` / `list_files` / `read_file` / `write_file` / `edit_file` / `shell`）、`resolveWorkspacePath` 工作区沙箱、`Approver` 审批流（`[y]/[a]/[n]`）、`MAX_STEPS = 12` 及 `--workspace` / `--auto-approve` 均保持一致。
+- **Session 持久化与跨实例恢复（`session.ts` / `agent.ts`）**：
+  - `SessionStore` 支持 `save(record)`、`load(sessionId)`、`findLatest()` 与按更新时间倒序的 `list()`。
+  - 严格校验 `sessionId`（`^[a-zA-Z0-9._-]{1,64}$`，拒绝 `/`、`\`、`..` 与空字符串），默认自动生成可读 ID（如 `20261227-172000-a1b2`）。
+  - 每次 `Agent.send()` 仅在整轮成功后提交内存状态并自动原子写盘；若中途出错，历史、用量、压缩计数与磁盘文件均保持回滚不变。
+  - 加载/切换会话（`loadSession` / `/load <id>`）会自动清空内存中的 `sessionApproved` 工具授权，防止高风险权限跨会话泄漏。
+- **Token 预算监控与回合安全上下文压缩（`context.ts` / `agent.ts`）**：
+  - `estimateTokens(history)` 基于每条消息结构开销 + UTF-8 字节数确定性估算上下文占用；`agent.getContextStats()` 返回估算 Token、预算上限、占比百分比与累计压缩次数。
+  - `groupTurns(history)` 仅以 `role === 'user' && typeof content === 'string'` 作为新回合起点，避免误切 Anthropic 的 `tool_result` 数组或 Responses 的 `function_call_output`。
+  - 压缩时完整保留最近 `keepRecentTurns`（默认 `2`）轮原文，将更早回合压缩为兼容三种协议的 `[历史对话压缩摘要]` user/assistant 对话对；支持阈值自动触发与 `await agent.compact()` / `/compact` 手动触发。
+- **完整保留 `prod-sdk` 与 Stage 3 全部能力**：
+  - 官方 `openai` / `@anthropic-ai/sdk` SDK、Chat/Responses/Anthropic 三协议、可配置本地模型（Splash / Ollama / LM Studio / vLLM）、6 个工作区沙箱工具、审批流（`[y]/[a]/[n]`）、超时重试与 JSONL 审计日志全部保留。
 
 ## 安装依赖与快速开始
 
@@ -43,13 +42,17 @@ npm ci
 运行示例：
 
 ```sh
-# 离线演示：在临时工作区演练只读自动放行、审批写入、拒绝编辑、用量统计与 JSONL 审计，结束后自动清理。
+# 离线演示：多轮工具与审批 -> 会话落盘 -> 新 Agent 实例恢复 -> 手动上下文压缩 -> 输出用量与 JSONL 审计（结束后自动清理）
 node main.ts
 
-# 本机 Splash 多轮对话，任选一种协议
+# 本机 Splash 多轮对话，任选一种协议（自动保存会话到 .agent/sessions）
 node main.ts --local chat
 node main.ts --local responses
 node main.ts --local anthropic
+
+# 指定会话 ID、恢复最新会话、自定义会话目录与上下文 Token 预算
+node main.ts --local chat --session sprint-1 --max-context-tokens 16000
+node main.ts --local chat --resume --session-dir ./my-sessions
 
 # 指定沙箱工作区、重试/超时参数与 JSONL 审计日志
 node main.ts --local chat --workspace ./sandbox --timeout 60 --max-retries 2 --audit-log ./audit.jsonl
@@ -57,8 +60,12 @@ node main.ts --local chat --workspace ./sandbox --auto-approve --no-stream "列�
 ```
 
 `--local` 默认使用 Splash 预设（`http://127.0.0.1:18354/v1`、`local/qwen4`、密钥 `local`），且与云端密钥（`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`）严格隔离，绝不向本地端点发送云端密钥。交互模式下支持：
-- `/usage`：查看当前会话累计请求数、Token 用量与耗时。
-- `/reset`：清空对话历史、本会话已授权工具集合与用量统计。
+- `/usage`：查看当前 `sessionId`、累计请求数、Token 用量、耗时、估算上下文占用（`~X / Y (Z%)`）与压缩次数。
+- `/compact`：手动压缩较早回合的上下文，并输出压缩前后的消息数与估算 Token 变化。
+- `/save`：立即保存当前会话到磁盘并输出路径。
+- `/load <id>`：加载指定历史会话到当前 `Agent`（会自动清空会话级工具授权）。
+- `/sessions`：按更新时间倒序列出已保存的会话摘要。
+- `/reset`：清空对话历史、本会话已授权工具集合、用量统计与压缩计数。
 - `/exit` 或 EOF：退出会话。
 
 ## Splash 说明
@@ -111,10 +118,12 @@ LOCAL_BASE_URL=http://127.0.0.1:18354/v1 LOCAL_MODEL=local/qwen4 node main.ts --
 
 ## 从 Java 对照阅读
 
-`main.ts` → `agent.ts` → `tools.ts` → `client.ts`
+`main.ts` → `agent.ts` → `session.ts` / `context.ts` → `tools.ts` → `client.ts`
 
-- **`main.ts`**：命令行入口、参数解析（`--base-url`、`--model`、`--timeout`、`--max-retries`、`--audit-log`）、基于 `node:readline/promises` 的交互式 REPL（含 `/usage`）与审批提示，以及临时目录离线演示。
-- **`agent.ts`**：核心 `Agent` 与 `AgentLoop`（`MAX_STEPS = 12`）、`SessionUsage` 统计、`sessionApproved` 会话授权集合与 `createJsonlAuditLogger` 审计记录器。
+- **`main.ts`**：命令行入口、参数解析（新增 `--session`、`--session-dir`、`--resume`、`--max-context-tokens`，保留 `--base-url`、`--model`、`--timeout`、`--max-retries`、`--audit-log`）、交互式 REPL（含 `/usage`、`/compact`、`/save`、`/load`、`/sessions`）与临时目录离线演示。
+- **`agent.ts`**：核心 `Agent` 与 `AgentLoop`（`MAX_STEPS = 12`）、事务性回滚提交、自动/手动上下文压缩编排、会话保存/恢复、`SessionUsage` 与 `ContextStats` 统计以及 `createJsonlAuditLogger` 审计记录器。
+- **`session.ts`**：`SessionStore` 与 `SessionRecord` 持久化层（相当于 Java 的 `SessionRepository`），负责 `sessionId` 严格校验、原子写盘（临时文件 + `rename`）、`load` / `list` / `findLatest`。
+- **`context.ts`**：上下文窗口预算管理与压缩模块（相当于 Java 的 `ContextCompactor`），包含确定性 `estimateTokens`、跨协议回合安全分组 `groupTurns` 以及 LLM + 确定性兜底的两级 `compactHistory`。
 - **`tools.ts`**：6 个工具的 JSON Schema 与风险分级、`resolveWorkspacePath` 工作区沙箱校验，以及文件与子进程执行实现。
 - **`client.ts`**：基于官方 `OpenAI` 与 `Anthropic` SDK 的三协议适配器、`resolveClientConfig` 配置解析与 URL 归一化、超时/重试配置与 `APIError` 统一格式化。
 
@@ -148,5 +157,5 @@ SPLASH_TEST=1 node --test *.test.ts
 ```
 
 - `npm run check`：执行严格 TypeScript 类型检查（`tsc --noEmit`）。
-- `node --test *.test.ts`：无需 API Key，覆盖全部 Stage 3 工具/沙箱/审批测试、用量统计与 JSONL 审计日志、`resolveClientConfig` 配置优先级与 URL 归一化测试，以及基于本地回环 HTTP 服务（`127.0.0.1:0`）对真实官方 OpenAI（Chat & Responses）与 Anthropic SDK 的流式/非流式/工具调用/错误格式化端到端测试。
+- `node --test *.test.ts`：无需 API Key，覆盖全部 Stage 3 工具/沙箱/审批测试、用量统计与 JSONL 审计日志、`resolveClientConfig` 配置优先级与 URL 归一化、真实官方 OpenAI（Chat & Responses）与 Anthropic SDK 回环端到端测试，以及 Stage 4 会话持久化、路径遍历拦截、失败回滚、跨协议回合边界压缩与两级摘要降级测试（`session.test.ts`）。
 - `SPLASH_TEST=1 node --test *.test.ts`：额外运行三个协议的本机联调（默认连 Splash，可通过 `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` 指向其他兼容服务）。

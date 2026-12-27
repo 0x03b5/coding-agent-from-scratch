@@ -1,5 +1,21 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  compactHistory,
+  DEFAULT_COMPACT_RATIO,
+  DEFAULT_KEEP_RECENT_TURNS,
+  DEFAULT_MAX_CONTEXT_TOKENS,
+  estimateTokens,
+  type CompactionResult,
+  type ContextStats,
+} from './context.ts';
+import {
+  generateSessionId,
+  SESSION_SCHEMA_VERSION,
+  validateSessionId,
+  type SessionRecord,
+  type SessionStore,
+} from './session.ts';
 import { executeTool, getToolDefinition, summarizeToolCall, type ToolRisk } from './tools.ts';
 
 export type Protocol = 'chat' | 'responses' | 'anthropic';
@@ -60,6 +76,12 @@ export type AgentOptions = {
   workspaceRoot?: string;
   approver?: Approver;
   auditLogger?: AuditLogger;
+  sessionStore?: SessionStore;
+  sessionId?: string;
+  modelName?: string;
+  maxContextTokens?: number;
+  compactRatio?: number;
+  keepRecentTurns?: number;
 };
 
 export const MAX_STEPS = 12;
@@ -101,7 +123,7 @@ function formatToolResult(protocol: Protocol, callId: string, text: string, fail
   }
 }
 
-/** 一个实例对应一段串行会话。每轮成功后才提交历史。 */
+/** 一个实例对应一段串行会话。每轮成功后才提交历史并自动落盘，失败时完整回滚。 */
 export class Agent {
   // private readonly 相当于 Java 的 private final。
   private readonly protocol: Protocol;
@@ -109,26 +131,171 @@ export class Agent {
   private readonly workspaceRoot: string;
   private readonly approver: Approver;
   private readonly auditLogger?: AuditLogger;
+  private readonly sessionStore?: SessionStore;
+  private readonly modelName: string;
+  private readonly maxContextTokens: number;
+  private readonly compactRatio: number;
+  private readonly keepRecentTurns: number;
   private readonly sessionApproved = new Set<string>();
+  private sessionId: string;
+  private createdAt: string;
   private history: Item[] = [];
   private sessionUsage: SessionUsage = emptyUsage();
+  private compactions = 0;
 
   constructor(protocol: Protocol, complete: Complete, options: AgentOptions = {}) {
+    const maxContextTokens = options.maxContextTokens ?? DEFAULT_MAX_CONTEXT_TOKENS;
+    const compactRatio = options.compactRatio ?? DEFAULT_COMPACT_RATIO;
+    const keepRecentTurns = options.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
+    if (!Number.isInteger(maxContextTokens) || maxContextTokens <= 0) {
+      throw new Error('maxContextTokens 必须是大于 0 的整数');
+    }
+    if (!Number.isFinite(compactRatio) || compactRatio <= 0 || compactRatio > 1) {
+      throw new Error('compactRatio 必须在 (0, 1] 范围内');
+    }
+    if (!Number.isInteger(keepRecentTurns) || keepRecentTurns < 1) {
+      throw new Error('keepRecentTurns 必须是大于等于 1 的整数');
+    }
+
     this.protocol = protocol;
     this.complete = complete;
     this.workspaceRoot = options.workspaceRoot ?? '.';
     this.approver = options.approver ?? defaultApprover;
     this.auditLogger = options.auditLogger;
+    this.sessionStore = options.sessionStore;
+    this.modelName = options.modelName ?? 'unknown';
+    this.maxContextTokens = maxContextTokens;
+    this.compactRatio = compactRatio;
+    this.keepRecentTurns = keepRecentTurns;
+    this.sessionId = options.sessionId ? validateSessionId(options.sessionId) : generateSessionId();
+    this.createdAt = new Date().toISOString();
+  }
+
+  getSessionId(): string {
+    return this.sessionId;
+  }
+
+  getHistory(): readonly Item[] {
+    return [...this.history];
   }
 
   reset(): void {
     this.history = [];
     this.sessionApproved.clear();
     this.sessionUsage = emptyUsage();
+    this.compactions = 0;
+    this.createdAt = new Date().toISOString();
   }
 
   getUsage(): SessionUsage {
     return { ...this.sessionUsage };
+  }
+
+  getContextStats(): ContextStats {
+    const estimatedTokens = estimateTokens(this.history);
+    const utilizationPercent = Math.round((estimatedTokens / this.maxContextTokens) * 1000) / 10;
+    return {
+      estimatedTokens,
+      maxContextTokens: this.maxContextTokens,
+      utilizationPercent,
+      compactions: this.compactions,
+      messageCount: this.history.length,
+    };
+  }
+
+  private buildRecord(history: readonly Item[], usage: SessionUsage, compactions: number): SessionRecord {
+    return {
+      version: SESSION_SCHEMA_VERSION,
+      sessionId: this.sessionId,
+      protocol: this.protocol,
+      model: this.modelName,
+      createdAt: this.createdAt,
+      updatedAt: new Date().toISOString(),
+      history: structuredClone(history) as Item[],
+      usage: { ...usage },
+      compactions,
+    };
+  }
+
+  toSessionRecord(): SessionRecord {
+    return this.buildRecord(this.history, this.sessionUsage, this.compactions);
+  }
+
+  async saveSession(store?: SessionStore): Promise<string> {
+    const targetStore = store ?? this.sessionStore;
+    if (!targetStore) {
+      throw new Error('未配置会话存储目录');
+    }
+    return targetStore.save(this.toSessionRecord());
+  }
+
+  loadRecord(record: SessionRecord): void {
+    if (record.protocol !== this.protocol) {
+      throw new Error(
+        `会话协议不匹配：当前为 ${this.protocol}，会话 ${record.sessionId} 为 ${record.protocol}`,
+      );
+    }
+    this.sessionId = validateSessionId(record.sessionId);
+    this.createdAt = record.createdAt;
+    this.history = structuredClone(record.history);
+    this.sessionUsage = { ...record.usage };
+    this.compactions = record.compactions;
+    // 切换或恢复会话时清空内存中的会话级工具授权，确保安全边界不跨会话泄漏。
+    this.sessionApproved.clear();
+  }
+
+  async loadSession(sessionId: string, store?: SessionStore): Promise<SessionRecord> {
+    const targetStore = store ?? this.sessionStore;
+    if (!targetStore) {
+      throw new Error('未配置会话存储目录');
+    }
+    const record = await targetStore.load(sessionId);
+    this.loadRecord(record);
+    return record;
+  }
+
+  async resumeLatest(store?: SessionStore): Promise<SessionRecord | undefined> {
+    const targetStore = store ?? this.sessionStore;
+    if (!targetStore) {
+      throw new Error('未配置会话存储目录');
+    }
+    const record = await targetStore.findLatest();
+    if (!record) {
+      return undefined;
+    }
+    this.loadRecord(record);
+    return record;
+  }
+
+  async compact(): Promise<CompactionResult> {
+    const compacted = await compactHistory(this.history, this.complete, {
+      keepRecentTurns: this.keepRecentTurns,
+    });
+    if (!compacted.result.compacted) {
+      return compacted.result;
+    }
+
+    const nextUsage = { ...this.sessionUsage };
+    if (compacted.result.mode === 'llm') {
+      nextUsage.requests += 1;
+      nextUsage.totalLatencyMs += compacted.durationMs ?? 0;
+      if (compacted.usage) {
+        nextUsage.inputTokens += compacted.usage.inputTokens;
+        nextUsage.outputTokens += compacted.usage.outputTokens;
+        nextUsage.totalTokens += compacted.usage.totalTokens;
+      }
+    }
+    const nextCompactions = this.compactions + 1;
+
+    if (this.sessionStore) {
+      await this.sessionStore.save(
+        this.buildRecord(compacted.history, nextUsage, nextCompactions),
+      );
+    }
+    this.history = compacted.history;
+    this.sessionUsage = nextUsage;
+    this.compactions = nextCompactions;
+    return compacted.result;
   }
 
   private async logAudit(event: AuditEvent): Promise<void> {
@@ -219,19 +386,42 @@ export class Agent {
     if (!question.trim()) {
       throw new Error('问题不能为空');
     }
-    // ... 将已有消息复制到新数组中，避免失败时污染已提交历史。
-    const pending: Item[] = [...this.history, { role: 'user', content: question }];
+    // 在副本上推进本轮状态：若任意步骤失败，内存历史/用量/压缩计数及磁盘会话都不会被污染。
+    let pending: Item[] = [...this.history, { role: 'user', content: question }];
+    const pendingUsage: SessionUsage = { ...this.sessionUsage };
+    let pendingCompactions = this.compactions;
+
+    const autoCompactThreshold = Math.floor(this.maxContextTokens * this.compactRatio);
+    if (estimateTokens(pending) >= autoCompactThreshold) {
+      const compacted = await compactHistory(pending, this.complete, {
+        keepRecentTurns: this.keepRecentTurns,
+      });
+      if (compacted.result.compacted) {
+        pending = compacted.history;
+        pendingCompactions += 1;
+        if (compacted.result.mode === 'llm') {
+          pendingUsage.requests += 1;
+          pendingUsage.totalLatencyMs += compacted.durationMs ?? 0;
+          if (compacted.usage) {
+            pendingUsage.inputTokens += compacted.usage.inputTokens;
+            pendingUsage.outputTokens += compacted.usage.outputTokens;
+            pendingUsage.totalTokens += compacted.usage.totalTokens;
+          }
+        }
+      }
+    }
+
     for (let step = 0; step < MAX_STEPS; step++) {
       const startedAt = Date.now();
       // await 等待本次模型调用完成；等待期间通过 emit 实时接收流式文字。
       const reply = await this.complete(pending, emit);
       const latencyMs = reply.durationMs ?? (Date.now() - startedAt);
-      this.sessionUsage.requests += 1;
-      this.sessionUsage.totalLatencyMs += latencyMs;
+      pendingUsage.requests += 1;
+      pendingUsage.totalLatencyMs += latencyMs;
       if (reply.usage) {
-        this.sessionUsage.inputTokens += reply.usage.inputTokens;
-        this.sessionUsage.outputTokens += reply.usage.outputTokens;
-        this.sessionUsage.totalTokens += reply.usage.totalTokens;
+        pendingUsage.inputTokens += reply.usage.inputTokens;
+        pendingUsage.outputTokens += reply.usage.outputTokens;
+        pendingUsage.totalTokens += reply.usage.totalTokens;
       }
 
       pending.push(...reply.items);
@@ -240,7 +430,14 @@ export class Agent {
         if (!reply.text.trim()) {
           throw new Error('模型回复为空');
         }
+        if (this.sessionStore) {
+          await this.sessionStore.save(
+            this.buildRecord(pending, pendingUsage, pendingCompactions),
+          );
+        }
         this.history = pending;
+        this.sessionUsage = pendingUsage;
+        this.compactions = pendingCompactions;
         return reply.text;
       }
       if (step === MAX_STEPS - 1) {
