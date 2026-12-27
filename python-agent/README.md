@@ -1,20 +1,19 @@
 # Python 3.10+ Coding Agent
 
-> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
+> **当前分支：`main` / `stage-4-session-context`（第四阶段：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> 在 `prod-sdk` / `main`（官方 SDK、6 个受控工具、工作目录沙箱、人工审批、用量统计、JSONL 审计日志与可配置本地模型）的基础上，新增零额外依赖的会话持久化（JSON 原子写入）、跨进程恢复、上下文 Token 估算与按轮次边界的自动/手动上下文压缩。
+> 在官方 SDK（6 个受控工具、工作目录沙箱、人工审批、用量统计、JSONL 审计日志与可配置本地模型）的基础上，新增零额外依赖的会话持久化（JSON 原子写入）、跨进程恢复、上下文 Token 估算与按轮次边界的自动/手动上下文压缩。
 
-## 五阶段分支渐进学习路线
+## 分支渐进学习路线
 
-1. **`stage-1-basic-loop`**：最小 Agent 循环（单协议工具调用 + 多轮上下文与失败回滚）。
+1. **`stage-1-basic-loop`**：Stage 1 · Mini Agent 起步（单轮单协议工具调用）。
 2. **`stage-2-multi-protocol`**：零依赖手写 `urllib` + SSE 生成器，看清 OpenAI Chat / Responses / Anthropic Messages 三种协议的底层报文。
 3. **`stage-3-tools-approval`**：在零依赖基础上引入 6 个文件/Shell 工具、工作目录沙箱与人工权限审批。
-4. **`prod-sdk` / `main`**：切换为官方 `openai` / `anthropic` SDK，加入超时/重试、用量统计、错误分类、JSONL 审计日志与灵活的本地模型配置。
-5. **`stage-4-session-context`（当前分支）**：新增 `session.py` 实现本地会话持久化、跨实例恢复、上下文窗口 Token 预算监控以及不拆散工具调用对的两级上下文压缩。
+4. **`stage-4-session-context` / `main`（当前分支）**：切换官方 `openai` / `anthropic` SDK，补齐超时重试、用量与 JSONL 审计、本地模型配置，并新增 `session.py` 实现本地会话持久化、跨实例恢复、上下文窗口 Token 预算监控与两级上下文压缩。
 
-## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
+## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
 
-| 维度 | 上一阶段（`prod-sdk` / `main`） | `stage-4-session-context`（当前分支） |
+| 维度 | 上一阶段（`stage-3-tools-approval`） | `stage-4-session-context` / `main`（当前分支） |
 | --- | --- | --- |
 | 会话持久化 | 对话仅驻留内存，进程退出即丢失 | 新增 `SessionStore` 与 `SessionRecord`，每轮成功后原子写入 `<session_dir>/<session_id>.json`（临时文件 + `os.replace`），失败回滚不破坏落盘文件 |
 | 跨进程恢复 | 不支持 | 新增 `--session`、`--session-dir`、`--resume` 与 `/sessions`、`/save`、`/load <id>`；恢复会话时保留历史、用量与压缩计数，并清空 `session_approved_tools` 防止权限跨会话泄漏 |
@@ -141,4 +140,4 @@ LOCAL_BASE_URL=http://127.0.0.1:11434/v1 LOCAL_MODEL=qwen2.5:7b .venv/bin/python
 SPLASH_TEST=1 .venv/bin/python -m unittest -v
 ```
 
-测试套件包含 `test_agent.py`（全部 Stage 3 + `prod-sdk` 协议/工具/沙箱/审批/审计/配置测试）与 `test_session.py`（Stage 4 会话持久化、原子写、路径穿越防护、跨实例恢复、失败回滚、Token 估算、三协议轮次边界压缩与自动/手动压缩测试）。
+测试套件包含 `test_agent.py`（官方 SDK 协议/工具/沙箱/审批/审计/本地配置测试）与 `test_session.py`（Stage 4 会话持久化、原子写、路径穿越防护、跨实例恢复、失败回滚、Token 估算、三协议轮次边界压缩与自动/手动压缩测试）。

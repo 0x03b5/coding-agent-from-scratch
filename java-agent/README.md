@@ -1,26 +1,25 @@
 # Java Coding Agent
 
-> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
+> **当前分支：`main` / `stage-4-session-context`（第四阶段：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> **与上一阶段（`prod-sdk` / `main`）的区别与强化点**：
+> **与上一阶段（`stage-3-tools-approval`）的区别与强化点**：
+> - **官方 SDK 迁移与生产可观测性**：从手写 OkHttp/SSE/DTO 升级为官方 `openai-java`（5.12.1）与 `anthropic-java`（3.27.0）SDK，补齐内置重试/超时、`SessionUsage` 统计、`JsonlAuditLogger` 审计日志与 `--local` 本地模型自由替换（严格隔离云端密钥）。
 > - **会话持久化（`SessionStore` / `SessionRecord` / `SessionSummary`）**：将多轮对话（含系统提示、用户消息、工具调用与工具结果、`SessionUsage`、压缩次数）以人类可读的 JSON 原子写入 `<sessionDir>/<sessionId>.json`（默认 `<workspaceRoot>/.agent/sessions`）；严格校验 `sessionId`（`^[a-zA-Z0-9._-]{1,64}$` 且禁止 `..`）防止路径穿越；失败或中断的轮次只回滚内存，绝不污染磁盘上的已保存会话；加载/切换会话时自动清空本会话临时工具授权，保障安全边界。
 > - **上下文窗口 Token 估算与按轮次安全压缩（`ContextCompactor` / `ContextStats` / `CompactionResult`）**：零依赖确定性估算消息 Token（每条固定开销 + UTF-8 字节数 `(bytes + 2) / 3`），监控当前上下文占预算（默认 `32000` tokens，自动压缩阈值 `75%`）的比例；按 `UserMessage` 划分原子轮次，**绝不拆散 `AssistantMessage(toolCalls)` 与 `ToolResults`**，保留最近 `2` 轮完整原文；优先调用无工具 LLM 生成中文摘要，若主摘要失败或返回空白则自动降级为确定性提取摘要。
 > - **CLI 与 REPL 会话管理增强**：新增 `--session <id>`、`--session-dir <dir>`、`--resume`、`--max-context-tokens <n>`；交互模式新增 `/sessions`、`/save`、`/load <id>`、`/compact`，并升级 `/usage` 同步展示当前会话 ID、上下文 Token 预算占比与压缩次数。
-> - **完整保留 `prod-sdk` 全部能力**：官方 `openai-java`（5.12.1）与 `anthropic-java`（3.27.0）SDK、6 个工作目录沙箱工具、风险分级审批、`JsonlAuditLogger` 审计日志、以及 `--local` 本地模型自由替换与云端密钥隔离机制保持不变。
 
-## 五阶段分支演进路径
+## 分支演进路径
 
-可按学习顺序切换各阶段分支对照阅读（默认 `main` 指向 `prod-sdk`）：
+可按学习顺序切换各阶段分支对照阅读（`main` 持续跟踪最新生产主线）：
 
-`stage-1-basic-loop` → `stage-2-multi-protocol` → `stage-3-tools-approval` → `prod-sdk`（`main`） → `stage-4-session-context`
+`stage-1-basic-loop` → `stage-2-multi-protocol` → `stage-3-tools-approval` → `stage-4-session-context`（`main`）
 
 | 分支 | 关注重点 | 核心新增能力 |
 | --- | --- | --- |
-| `stage-1-basic-loop` | 最小 Agent 主循环：单协议多轮对话与工具调用闭环 | 最小化单协议实现 |
+| `stage-1-basic-loop` | Stage 1 · Mini Agent 起步：单轮单协议 Agent Loop 与基础工具调用 | JDK `HttpClient` + Jackson 极简实现 |
 | `stage-2-multi-protocol` | 理解三大协议格式、SSE 逐帧解析、多轮上下文与 HTTP 重试原理 | 手写 OkHttp + `SseReader` + 协议 DTO + `RetryPolicy` |
 | `stage-3-tools-approval` | 理解 Coding Agent 文件/Shell 工具、工作目录沙箱与风险分级审批 | `Workspace`、6 工具与 `ToolApprover` |
-| `prod-sdk` / `main` | 面向生产的官方 SDK 迁移、Token/延迟可观测性与 JSONL 审计日志 | 官方 `openai-java` + `anthropic-java`、`SessionUsage`、`JsonlAuditLogger` |
-| **`stage-4-session-context`（当前）** | 长会话工程化：会话持久化、上下文窗口压缩与 Token 预算监控 | `SessionStore`、`SessionRecord`、`ContextCompactor`、`ContextStats`、CLI/REPL 会话命令 |
+| **`stage-4-session-context` / `main`（当前）** | 官方 SDK 生产化、可观测性与长会话持久化/上下文压缩 | 官方 `openai-java` + `anthropic-java`、`SessionStore`、`ContextCompactor`、`JsonlAuditLogger` |
 
 ## 核心架构与阅读顺序
 

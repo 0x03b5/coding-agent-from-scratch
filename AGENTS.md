@@ -11,18 +11,18 @@
    - 避免过度工程化、无必要的设计模式或提前引入暂不需要的复杂架构。
 2. **按分支区分协议实现方式（零 AI 框架）**
    - `stage-1-basic-loop`、`stage-2-multi-protocol`、`stage-3-tools-approval` 分支：不引入 AI 框架与模型厂商 SDK，直接基于基础 HTTP/JSON/SSE 手写协议交互，便于看清底层细节。
-   - `prod-sdk` / `main` 及后续阶段分支（`stage-4-*` 起）：依然不引入 Spring AI、LangChain 等高层 Agent 框架，但使用各语言官方 OpenAI / Anthropic SDK，补齐重试、超时、Token 统计、审计日志等接近生产环境的能力。
+   - `main` 及 `stage-4-*` 起各演进分支：依然**不引入** Spring AI、LangChain 等高层 Agent 框架，保持自研薄 `AgentLoop` 100% 可控，但使用各语言官方 OpenAI / Anthropic SDK，补齐重试、超时、Token 统计、审计日志等接近生产环境的能力。
 3. **分阶段分支开发约定（硬性要求）**
-   - 围绕核心能力由简到繁逐步扩展：
+   - `stage-1` ~ `stage-N` 为按能力演进的冻结学习分支，`main` 为持续演进的最新生产主线：
      1. `stage-1-basic-loop`：Mini Agent 起步：最小单轮 Agent Loop 与基础工具调用
      2. `stage-2-multi-protocol`：多协议适配（OpenAI Chat / Responses / Anthropic）、多轮对话与 SSE 流式输出
      3. `stage-3-tools-approval`：文件 / Shell 工具、工作目录沙箱与权限审批
-     4. `prod-sdk` / `main`：官方 SDK 迁移、本地模型配置化、Token 统计与审计日志
-     5. `stage-4-session-context`：Session 持久化、上下文压缩与 Token 预算监控
-     6. `stage-5-events-hooks`：事件总线、插件机制与 Hook
-     7. `stage-6-mcp-subagent`：MCP、SubAgent 与任务调度
-     8. `stage-7-acp-server`：实现 ACP Server，接入外部 Coding Agent 客户端
-   - **每个新阶段必须创建并切换到独立的新分支**，禁止在旧阶段分支上直接覆盖实现，保证初学者可以按分支顺序由浅入深切换对比学习。
+     4. `stage-4-session-context`：官方 SDK 迁移、可观测性与审计、Session 持久化、上下文压缩与 Token 预算监控
+     5. `stage-5-events-hooks`：事件总线、插件机制与 Hook
+     6. `stage-6-mcp-subagent`：MCP、SubAgent 与任务调度
+     7. `stage-7-acp-server`：实现 ACP Server，接入外部 Coding Agent 客户端
+     - `main`：持续合入最新已验证的生产演进阶段（官方 SDK + 自研核心）
+   - **每个新阶段必须创建并切换到独立的新分支**，禁止在旧阶段分支上直接覆盖实现，保证初学者可以按分支顺序由浅入深切换对比学习；验证通过后再同步推进 `main`。
    - 每个阶段分支须同步覆盖全部四个语言模块（`java-agent`、`go-agent`、`ts-agent`、`python-agent`），在各模块与根 `README.md` 中清晰总结「与上一阶段的区别与强化点」，经全语言离线演示与单元测试验证后按模块清晰提交。
    - 未明确要求时，不要越级堆砌后续阶段的功能。
 4. **安全默认边界**

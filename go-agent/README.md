@@ -1,20 +1,19 @@
 # Go Coding Agent（`stage-4-session-context` 第四阶段：Session 持久化、上下文压缩与 Token 预算监控）
 
-> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
+> **当前分支：`main` / `stage-4-session-context`（第四阶段：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> **与上一阶段（`prod-sdk` / `main`）的区别与强化点**：
+> **与上一阶段（`stage-3-tools-approval`）的区别与强化点**：
+> - **官方 SDK 与生产可观测性（`client.go`）**：切换官方 OpenAI (`openai-go/v3`) & Anthropic (`anthropic-sdk-go`) SDK，补齐超时重试、错误分类、`/usage` 统计、JSONL 审计日志与可配置本地/云端模型。
 > - **Session 持久化与原子落盘（`session.go`）**：新增 `SessionStore` 与 `SessionRecord`，将会话历史、Token 用量与压缩次数以格式化 JSON 原子写入 `<workspaceRoot>/.agent/sessions/<sessionId>.json`（同目录临时文件 + `os.Rename`，防中途崩溃损坏）；严格校验 `sessionId`（`^[a-zA-Z0-9._-]{1,64}$`，拒绝 `/`、`\`、`..` 与空值）防止路径穿越；支持 `--session <id>`、`--session-dir <dir>`、`--resume` 以及每轮成功后自动保存、失败轮次严格回滚且不覆盖磁盘快照。
 > - **上下文窗口 Token 估算与预算监控（`context.go`）**：零依赖确定性估算器 `EstimateTokens(history)`（每条消息固定开销 + ASCII/非 ASCII 字节与字符启发式），通过 `Agent.ContextStats()` 与 `--max-context-tokens <n>`（默认 `32000`）实时监控上下文占用百分比（`/usage` 同步展示会话 ID、Token 统计、预算占比与压缩次数）。
 > - **轮次边界安全的两级上下文压缩（`context.go` & `agent.go`）**：按“真实用户文本提问”切分原子轮次（严格排除 Anthropic `tool_result` 与 Responses `function_call_output`，**绝不拆分 `tool_call` 与 `tool_result`**），保留最近 `KeepRecentTurns`（默认 `2`）轮原样，将更早轮次压缩为三协议通用的摘要交替对。优先调用模型生成中文摘要；若摘要调用失败、返回空文本或误调工具，自动退回确定性抽取式兜底摘要，确保压缩永不中断会话。当估算上下文达到 `75%` 预算时自动压缩，也支持 `/compact` 手动触发。
 > - **增强 REPL 会话管理（`main.go`）**：新增 `/sessions`、`/save`、`/load <id>`（加载时自动清空 `sessionApproved` 审批缓存确保安全）、`/compact`，并升级 `/usage` 与零密钥离线演示（完整演示多轮工具/审批 → 落盘 → 新建 Agent 恢复 → 压缩 → `/usage` 与审计日志）。
-> - **完整保留 `prod-sdk` 全部能力**：官方 OpenAI & Anthropic Go SDK、超时重试与错误分类、6 个统一工具、工作目录沙箱、fail-closed 交互审批、JSONL 审计日志与可配置本地/云端模型全部完整保留。
 >
 > **完整演进路线**：
-> 1. `stage-1-basic-loop`：最小教学版单协议 Agent Loop（理解核心循环与工具调用）。
+> 1. `stage-1-basic-loop`：Stage 1 · Mini Agent 起步（单轮单协议 Agent Loop 与只读工具）。
 > 2. `stage-2-multi-protocol`：纯标准库手写 HTTP/SSE 多协议客户端与多轮 Agent Loop（看清每一层字节与协议细节）。
 > 3. `stage-3-tools-approval`：6 个文件/Shell 工具、工作目录沙箱与 fail-closed 权限审批。
-> 4. `prod-sdk`（`main` 默认指向此分支）：切换官方 OpenAI & Anthropic SDK，补齐超时重试、用量统计、错误分类与 JSONL 审计日志。
-> 5. `stage-4-session-context`（当前分支）：新增 Session 原子持久化/恢复、轮次边界安全的两级上下文压缩与 Token 预算监控。
+> 4. `stage-4-session-context` / `main`（当前分支）：官方 OpenAI & Anthropic SDK、用量与审计日志、Session 原子持久化/恢复、轮次边界安全的两级上下文压缩与 Token 预算监控。
 
 以下命令均在 `go-agent/` 目录运行。
 

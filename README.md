@@ -2,21 +2,22 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
+**当前分支：`main`（与最新阶段 `stage-4-session-context` 同步：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
 
 ## 分支学习路径（由浅入深）
 
-仓库按演进阶段划分为五个递进分支，建议按顺序切换阅读：
+仓库按演进阶段划分冻结里程碑分支，`main` 持续跟踪最新生产演进主线（官方 SDK + 自研核心，零 Spring AI / LangChain 等重型框架），建议按顺序切换阅读：
 
 1. **`stage-1-basic-loop`**（**Stage 1 · Mini Agent 起步**）：零 AI 框架、零厂商 SDK，单轮提问、单一非流式协议（Anthropic Messages）、单一受控只读工具，几十行代码看穿最小 Agent Loop 核心闭环。
 2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
 3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
-4. **`main` / `prod-sdk`**：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
-5. **`stage-4-session-context`**（当前分支）：在官方 SDK 基础上，补齐长会话必备的 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
+4. **`stage-4-session-context` / `main`**（当前分支）：改用各语言官方 OpenAI / Anthropic SDK（补齐重试、超时、本地模型配置化、`/usage` 用量统计与 JSONL 工具审计日志），并新增 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
 
-## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
+## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
 
-上一阶段虽然已有官方 SDK、工具审批与累计 Token 统计，但会话历史仍仅保存在进程内存中（重启即丢失）且随对话变长会无限膨胀。本分支重点补齐长会话管理闭环：
+在第三阶段完成手写 HTTP/SSE 与文件/Shell 审批闭环后，本阶段完成了**官方 SDK 生产化迁移**与**长会话管理闭环**：
+
+- **官方 SDK 迁移与生产可观测性**：四语言统一迁移至官方 OpenAI / Anthropic SDK，补齐 `--timeout` / `--max-retries`、可配置本地模型（`--base-url` / `--model` / `LOCAL_*`）、`/usage` 统计与 `--audit-log` JSONL 工具审计日志。
 
 - **Session JSON 持久化与跨进程恢复**：
   - 默认保存到 `<workspace>/.agent/sessions/<sessionId>.json`（可通过 `--session-dir` 自定义），采用临时文件 + 原子重命名防损坏；严格校验 `sessionId`（`[a-zA-Z0-9._-]`），拦截路径穿越。

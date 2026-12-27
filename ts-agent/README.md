@@ -1,10 +1,11 @@
 # TypeScript · Node.js 24+ Coding Agent
 
-> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
+> **当前分支：`main` / `stage-4-session-context`（第四阶段：官方 SDK + Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> **分支演进路线**：`stage-1-basic-loop`（单协议基础循环） → `stage-2-multi-protocol`（手写 HTTP/SSE 多协议） → `stage-3-tools-approval`（文件/Shell 工具、工作区沙箱与权限审批） → `prod-sdk` / `main`（官方 SDK + 可观测性与审计） → `stage-4-session-context`（Session 持久化、上下文压缩与 Token 预算监控）。
+> **分支演进路线**：`stage-1-basic-loop`（Mini Agent 起步） → `stage-2-multi-protocol`（手写 HTTP/SSE 多协议） → `stage-3-tools-approval`（文件/Shell 工具、工作区沙箱与权限审批） → `stage-4-session-context` / `main`（官方 SDK、可观测性/审计、Session 持久化与上下文压缩）。
 >
-> **与上一阶段（`prod-sdk` / `main`）的区别与强化点**：
+> **与上一阶段（`stage-3-tools-approval`）的区别与强化点**：
+> - **官方 SDK 与可观测性**：迁移至官方 `openai` / `@anthropic-ai/sdk` SDK，补齐超时重试、可配置本地模型、`/usage` 统计与 JSONL 工具审计日志。
 > - **Session 持久化（`session.ts`）**：新增 `SessionStore` 与 `SessionRecord`（schema `version: 1`），以格式化 JSON 存放在 `<workspaceRoot>/.agent/sessions/<sessionId>.json`（可通过 `--session-dir` 覆盖）；采用同目录临时文件 + 原子 `rename` 落盘、严格 `sessionId` 正则校验防路径遍历；每轮成功后自动保存，失败回合完整回滚且不覆盖磁盘文件。
 > - **上下文预算监控与回合安全压缩（`context.ts`）**：内置零依赖确定性估算器 `estimateTokens(history)` 与上下文预算统计（默认 `maxContextTokens = 32000`，`75%` 阈值自动触发压缩，保留最近 `keepRecentTurns = 2` 轮原文）；按真实用户文本消息划分原子回合，跨 `chat` / `responses` / `anthropic` 三种协议绝不拆分 `tool_call` 与 `tool_result`。
 > - **两级摘要降级**：优先调用当前模型生成简洁中文摘要，若摘要请求异常、返回空文本或误触发工具调用，自动降级为确定性抽取式摘要，确保压缩永不中断会话。
@@ -16,7 +17,7 @@
 > - 需要 **Node.js 24+**（利用原生 TypeScript 语法剥离直接执行 `.ts` 文件）。
 > - `shell` 工具底层通过 `sh -c` 执行命令，原生适用于 **macOS / Linux**；在 **Windows** 上请通过 **WSL** 或 **Git Bash** 运行。
 
-## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
+## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
 
 - **Session 持久化与跨实例恢复（`session.ts` / `agent.ts`）**：
   - `SessionStore` 支持 `save(record)`、`load(sessionId)`、`findLatest()` 与按更新时间倒序的 `list()`。
@@ -27,7 +28,7 @@
   - `estimateTokens(history)` 基于每条消息结构开销 + UTF-8 字节数确定性估算上下文占用；`agent.getContextStats()` 返回估算 Token、预算上限、占比百分比与累计压缩次数。
   - `groupTurns(history)` 仅以 `role === 'user' && typeof content === 'string'` 作为新回合起点，避免误切 Anthropic 的 `tool_result` 数组或 Responses 的 `function_call_output`。
   - 压缩时完整保留最近 `keepRecentTurns`（默认 `2`）轮原文，将更早回合压缩为兼容三种协议的 `[历史对话压缩摘要]` user/assistant 对话对；支持阈值自动触发与 `await agent.compact()` / `/compact` 手动触发。
-- **完整保留 `prod-sdk` 与 Stage 3 全部能力**：
+- **官方 SDK 迁移与 Stage 3 完整能力**：
   - 官方 `openai` / `@anthropic-ai/sdk` SDK、Chat/Responses/Anthropic 三协议、可配置本地模型（Splash / Ollama / LM Studio / vLLM）、6 个工作区沙箱工具、审批流（`[y]/[a]/[n]`）、超时重试与 JSONL 审计日志全部保留。
 
 ## 安装依赖与快速开始
