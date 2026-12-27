@@ -1,14 +1,30 @@
 import { strict as assert } from 'node:assert';
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import test from 'node:test';
-import { Agent, MAX_STEPS, type ApprovalRequest, type Item } from './agent.ts';
-import { body, client, readStream } from './client.ts';
-import { executeTool, resolveWorkspacePath, toolDefinitions } from './tools.ts';
+import {
+  Agent,
+  createJsonlAuditLogger,
+  MAX_STEPS,
+  type ApprovalRequest,
+  type AuditEvent,
+  type Item,
+} from './agent.ts';
+import {
+  client,
+  DEFAULT_LOCAL_API_KEY,
+  DEFAULT_LOCAL_BASE_URL,
+  DEFAULT_LOCAL_MODEL,
+  resolveClientConfig,
+} from './client.ts';
+import { executeTool, resolveWorkspacePath } from './tools.ts';
 
-async function withTempWorkspace(run: (workspaceDir: string, outsideDir: string) => Promise<void>): Promise<void> {
+async function withTempWorkspace(
+  run: (workspaceDir: string, outsideDir: string) => Promise<void>,
+): Promise<void> {
   const base = await mkdtemp(path.join(os.tmpdir(), 'ts-agent-test-'));
   const workspaceDir = path.join(base, 'workspace');
   const outsideDir = path.join(base, 'outside');
@@ -18,6 +34,41 @@ async function withTempWorkspace(run: (workspaceDir: string, outsideDir: string)
     await run(workspaceDir, outsideDir);
   } finally {
     await rm(base, { recursive: true, force: true });
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+}
+
+async function withMockServer(
+  handler: (req: IncomingMessage, res: ServerResponse, body: Record<string, unknown>) => void,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const server = createServer((req, res) => {
+    readJsonBody(req)
+      .then((body) => handler(req, res, body))
+      .catch((error: unknown) => {
+        res.statusCode = 500;
+        res.end(String(error));
+      });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    await run(baseUrl);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
   }
 }
 
@@ -45,40 +96,6 @@ await test('未知工具拦截和循环上限', async () => {
 
   const agent = new Agent('chat', async () => ({ text: '', calls: [call], items: [] }));
   await assert.rejects(agent.send('循环'), new RegExp(String(MAX_STEPS)));
-});
-
-await test('拼接交错的工具参数，断流不执行', async () => {
-  const fragment = (index: number, args: string) => ({
-    index,
-    id: String(index),
-    function: { name: args === '{' ? 'read_file' : '', arguments: args },
-  });
-  const data = [
-    { choices: [{ delta: { tool_calls: [fragment(0, '{'), fragment(1, '{')] } }] },
-    {
-      choices: [{
-        delta: { tool_calls: [fragment(1, '"n":2}'), fragment(0, '"n":1}')] },
-        finish_reason: 'tool_calls',
-      }],
-    },
-  ].map((item) => 'data: ' + JSON.stringify(item) + '\r\n\r\n');
-
-  const failOnText = () => {
-    assert.fail('仅包含工具调用的流不应输出普通文本');
-  };
-
-  await assert.rejects(readStream('chat', Readable.from(data), failOnText));
-  const reply = await readStream('chat', Readable.from([...data, 'data: [DONE]\n\n']), failOnText);
-  assert.deepEqual(reply.calls.map((c) => c.args.n), [1, 2]);
-});
-
-await test('三种协议请求体均包含全部 6 个工具定义', () => {
-  assert.equal(toolDefinitions.length, 6);
-  for (const protocol of ['chat', 'responses', 'anthropic'] as const) {
-    const payload = body(protocol, [], 'test-model', false);
-    const tools = payload.tools as unknown[];
-    assert.equal(tools.length, 6);
-  }
 });
 
 await test('6 个工具基本功能：版本、列目录、读取、写入、编辑与命令执行', async () => {
@@ -232,9 +249,11 @@ await test('shell 支持超时终止与 8KB 输出截断', async () => {
   });
 });
 
-await test('权限审批：allow_once、allow_session（含 reset 清空）与 deny', async () => {
-  await withTempWorkspace(async (workspace) => {
-    // 1. 默认 fail-closed：未配置 approver 时只读放行，写入被拒且不会落盘。
+await test('权限审批、SessionUsage 累计与 JSONL 审计日志', async () => {
+  await withTempWorkspace(async (workspace, outside) => {
+    const auditFile = path.join(outside, 'audit.jsonl');
+
+    // 1. 默认 fail-closed + JSONL 审计（只读 auto，写入 deny）
     let failClosedStep = 0;
     const failClosedAgent = new Agent(
       'anthropic',
@@ -248,6 +267,8 @@ await test('权限审批：allow_once、allow_session（含 reset 清空）与 d
               { id: 'w1', name: 'write_file', args: { path: 'denied.txt', content: 'nope' } },
             ],
             items: [{ role: 'assistant', content: [{ type: 'text', text: 'call' }] }],
+            usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+            durationMs: 25,
           };
         }
         const last = history.at(-1);
@@ -257,14 +278,52 @@ await test('权限审批：allow_once、allow_session（含 reset 清空）与 d
         assert.equal(blocks[0]?.content, process.versions.node);
         assert.equal(blocks[1]?.is_error, true);
         assert.match(String(blocks[1]?.content), /用户拒绝了本次工具调用（write_file）/);
-        return { text: '已处理拒绝', calls: [], items: [{ role: 'assistant', content: [] }] };
+        return {
+          text: '已处理拒绝',
+          calls: [],
+          items: [{ role: 'assistant', content: [] }],
+          usage: { inputTokens: 150, outputTokens: 30, totalTokens: 180 },
+          durationMs: 35,
+        };
       },
-      { workspaceRoot: workspace },
+      {
+        workspaceRoot: workspace,
+        auditLogger: createJsonlAuditLogger(auditFile),
+      },
     );
+
     assert.equal(await failClosedAgent.send('测试默认拒绝'), '已处理拒绝');
     await assert.rejects(access(path.join(workspace, 'denied.txt')));
 
-    // 2. allow_once -> 每次都问；allow_session -> 同会话自动放行；reset() -> 清空会话授权。
+    assert.deepEqual(failClosedAgent.getUsage(), {
+      requests: 2,
+      inputTokens: 250,
+      outputTokens: 50,
+      totalTokens: 300,
+      totalLatencyMs: 60,
+    });
+
+    const auditLines = (await readFile(auditFile, 'utf8')).trim().split('\n');
+    assert.equal(auditLines.length, 2);
+    const firstAudit = JSON.parse(auditLines[0] ?? '{}') as AuditEvent;
+    const secondAudit = JSON.parse(auditLines[1] ?? '{}') as AuditEvent;
+    assert.equal(firstAudit.toolName, 'runtime_version');
+    assert.equal(firstAudit.decision, 'auto');
+    assert.equal(firstAudit.error, false);
+    assert.equal(secondAudit.toolName, 'write_file');
+    assert.equal(secondAudit.decision, 'deny');
+    assert.equal(secondAudit.error, true);
+
+    failClosedAgent.reset();
+    assert.deepEqual(failClosedAgent.getUsage(), {
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      totalLatencyMs: 0,
+    });
+
+    // 2. allow_once -> allow_session -> 自动放行 -> reset 清空授权后被 deny
     const requests: ApprovalRequest[] = [];
     const decisions = ['allow_once', 'allow_session', 'deny'] as const;
     let decisionIndex = 0;
@@ -300,36 +359,694 @@ await test('权限审批：allow_once、allow_session（含 reset 清空）与 d
           requests.push(request);
           return decisions[decisionIndex++] ?? 'deny';
         },
+        auditLogger: createJsonlAuditLogger(auditFile),
       },
     );
 
-    // 第 1 次：allow_once -> 询问 1 次并写入 f1.txt
     await agent.send('写 1');
     assert.equal(requests.length, 1);
     assert.equal(await readFile(path.join(workspace, 'f1.txt'), 'utf8'), 'v1');
 
-    // 第 2 次：allow_session -> 询问第 2 次并写入 f2.txt，记录会话授权
     await agent.send('写 2');
     assert.equal(requests.length, 2);
     assert.equal(await readFile(path.join(workspace, 'f2.txt'), 'utf8'), 'v2');
 
-    // 第 3 次：已在 sessionApproved 中 -> 不再询问，直接写入 f3.txt
     await agent.send('写 3');
     assert.equal(requests.length, 2);
     assert.equal(await readFile(path.join(workspace, 'f3.txt'), 'utf8'), 'v3');
 
-    // reset 清空会话授权后，第 4 次重新触发审批并被 deny -> 不写入 f4.txt
     agent.reset();
     const deniedReply = await agent.send('写 4');
     assert.equal(requests.length, 3);
     assert.match(deniedReply, /用户拒绝了本次工具调用（write_file）/);
     await assert.rejects(access(path.join(workspace, 'f4.txt')));
+
+    const allAudits = (await readFile(auditFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AuditEvent);
+    assert.deepEqual(
+      allAudits.slice(2).map((e) => [e.decision, e.error]),
+      [
+        ['allow_once', false],
+        ['allow_session', false],
+        ['allow_session', false],
+        ['deny', true],
+      ],
+    );
   });
+});
+
+await test('官方 OpenAI SDK（Chat Completions）：非流式、流式、工具调用与用量', async () => {
+  await withTempWorkspace(async (workspace) => {
+    let callCount = 0;
+    await withMockServer(
+      (req, res, payload) => {
+        assert.equal(req.url, '/v1/chat/completions');
+        assert.equal((payload.tools as unknown[]).length, 6);
+        callCount++;
+
+        if (payload.stream === true) {
+          assert.deepEqual(payload.stream_options, { include_usage: true });
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          if (callCount === 3) {
+            const chunks = [
+              {
+                id: 'c-s1',
+                object: 'chat.completion.chunk',
+                created: 1,
+                model: 'test-model',
+                choices: [{
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [{ index: 0, id: 'tc-stream', type: 'function', function: { name: 'runtime_', arguments: '{' } }],
+                  },
+                  finish_reason: null,
+                }],
+              },
+              {
+                id: 'c-s1',
+                object: 'chat.completion.chunk',
+                created: 1,
+                model: 'test-model',
+                choices: [{
+                  index: 0,
+                  delta: {
+                    tool_calls: [{ index: 0, function: { name: 'version', arguments: '}' } }],
+                  },
+                  finish_reason: 'tool_calls',
+                }],
+              },
+              {
+                id: 'c-s1',
+                object: 'chat.completion.chunk',
+                created: 1,
+                model: 'test-model',
+                choices: [],
+                usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+              },
+            ];
+            for (const chunk of chunks) {
+              res.write('data: ' + JSON.stringify(chunk) + '\n\n');
+            }
+            res.end('data: [DONE]\n\n');
+            return;
+          }
+
+          const messages = payload.messages as Item[];
+          const toolContent = String(messages.at(-1)?.content ?? '');
+          const textChunks = [
+            {
+              id: 'c-s2',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'test-model',
+              choices: [{ index: 0, delta: { role: 'assistant', content: '版本=' }, finish_reason: null }],
+            },
+            {
+              id: 'c-s2',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'test-model',
+              choices: [{ index: 0, delta: { content: toolContent }, finish_reason: 'stop' }],
+            },
+            {
+              id: 'c-s2',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'test-model',
+              choices: [],
+              usage: { prompt_tokens: 60, completion_tokens: 15, total_tokens: 75 },
+            },
+          ];
+          for (const chunk of textChunks) {
+            res.write('data: ' + JSON.stringify(chunk) + '\n\n');
+          }
+          res.end('data: [DONE]\n\n');
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (callCount === 1) {
+          res.end(
+            JSON.stringify({
+              id: 'c-1',
+              object: 'chat.completion',
+              created: 1,
+              model: 'test-model',
+              choices: [{
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'runtime_version', arguments: '{}' } }],
+                },
+                finish_reason: 'tool_calls',
+              }],
+              usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+            }),
+          );
+          return;
+        }
+        const messages = payload.messages as Item[];
+        const toolContent = String(messages.at(-1)?.content ?? '');
+        res.end(
+          JSON.stringify({
+            id: 'c-2',
+            object: 'chat.completion',
+            created: 1,
+            model: 'test-model',
+            choices: [{
+              index: 0,
+              message: { role: 'assistant', content: 'NonStream:' + toolContent },
+              finish_reason: 'stop',
+            }],
+            usage: { prompt_tokens: 30, completion_tokens: 8, total_tokens: 38 },
+          }),
+        );
+      },
+      async (baseUrl) => {
+        const agent = new Agent(
+          'chat',
+          client('chat', {
+            baseURL: baseUrl + '/v1',
+            apiKey: 'test-key',
+            model: 'test-model',
+            maxRetries: 0,
+          }),
+          { workspaceRoot: workspace },
+        );
+
+        const nonStream = await agent.send('查版本');
+        assert.equal(nonStream, 'NonStream:' + process.versions.node);
+
+        const streamed: string[] = [];
+        const streamReply = await agent.send('流式查版本', (part) => {
+          streamed.push(part);
+        });
+        assert.equal(streamReply, '版本=' + process.versions.node);
+        assert.deepEqual(streamed, ['版本=', process.versions.node]);
+
+        const usage = agent.getUsage();
+        assert.equal(usage.requests, 4);
+        assert.equal(usage.inputTokens, 150);
+        assert.equal(usage.outputTokens, 38);
+        assert.equal(usage.totalTokens, 188);
+      },
+    );
+  });
+});
+
+await test('官方 OpenAI SDK（Responses API）：非流式、流式、工具调用与用量', async () => {
+  await withTempWorkspace(async (workspace) => {
+    let callCount = 0;
+    await withMockServer(
+      (req, res, payload) => {
+        assert.equal(req.url, '/v1/responses');
+        assert.equal((payload.tools as unknown[]).length, 6);
+        callCount++;
+
+        if (payload.stream === true) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          const events = [
+            { type: 'response.output_text.delta', delta: '流式:' },
+            { type: 'response.output_text.delta', delta: 'OK' },
+            {
+              type: 'response.completed',
+              response: {
+                id: 'resp-s1',
+                object: 'response',
+                status: 'completed',
+                output: [
+                  {
+                    type: 'message',
+                    id: 'm1',
+                    role: 'assistant',
+                    status: 'completed',
+                    content: [{ type: 'output_text', text: '流式:OK', annotations: [] }],
+                  },
+                ],
+                usage: { input_tokens: 50, output_tokens: 12, total_tokens: 62 },
+              },
+            },
+          ];
+          for (const event of events) {
+            res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+          }
+          res.end();
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (callCount === 1) {
+          res.end(
+            JSON.stringify({
+              id: 'resp-1',
+              object: 'response',
+              status: 'completed',
+              output: [
+                {
+                  type: 'function_call',
+                  id: 'fc-1',
+                  call_id: 'call-1',
+                  name: 'runtime_version',
+                  arguments: '{}',
+                },
+              ],
+              usage: { input_tokens: 25, output_tokens: 7, total_tokens: 32 },
+            }),
+          );
+          return;
+        }
+        const input = payload.input as Item[];
+        const toolOut = String(input.at(-1)?.output ?? '');
+        res.end(
+          JSON.stringify({
+            id: 'resp-2',
+            object: 'response',
+            status: 'completed',
+            output: [
+              {
+                type: 'message',
+                id: 'm2',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: 'Resp:' + toolOut, annotations: [] }],
+              },
+            ],
+            usage: { input_tokens: 35, output_tokens: 9, total_tokens: 44 },
+          }),
+        );
+      },
+      async (baseUrl) => {
+        const agent = new Agent(
+          'responses',
+          client('responses', {
+            baseURL: baseUrl + '/v1',
+            apiKey: 'test-key',
+            model: 'test-model',
+            maxRetries: 0,
+          }),
+          { workspaceRoot: workspace },
+        );
+
+        const first = await agent.send('查版本');
+        assert.equal(first, 'Resp:' + process.versions.node);
+
+        const streamed: string[] = [];
+        const second = await agent.send('流式回答', (part) => {
+          streamed.push(part);
+        });
+        assert.equal(second, '流式:OK');
+        assert.deepEqual(streamed, ['流式:', 'OK']);
+
+        const usage = agent.getUsage();
+        assert.equal(usage.requests, 3);
+        assert.equal(usage.inputTokens, 110);
+        assert.equal(usage.outputTokens, 28);
+        assert.equal(usage.totalTokens, 138);
+      },
+    );
+  });
+});
+
+await test('官方 Anthropic SDK（Messages API）：非流式、流式、工具调用与用量', async () => {
+  await withTempWorkspace(async (workspace) => {
+    let callCount = 0;
+    await withMockServer(
+      (req, res, payload) => {
+        assert.equal(req.url, '/v1/messages');
+        assert.equal((payload.tools as unknown[]).length, 6);
+        callCount++;
+
+        if (payload.stream === true) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          const writeSse = (event: string, data: unknown): void => {
+            res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+          if (callCount === 3) {
+            writeSse('message_start', {
+              type: 'message_start',
+              message: {
+                id: 'msg-s1',
+                type: 'message',
+                role: 'assistant',
+                model: 'test-claude',
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 45, output_tokens: 1 },
+              },
+            });
+            writeSse('content_block_start', {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'tool_use', id: 'tu-s1', name: 'runtime_version', input: {} },
+            });
+            writeSse('content_block_delta', {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'input_json_delta', partial_json: '{}' },
+            });
+            writeSse('content_block_stop', { type: 'content_block_stop', index: 0 });
+            writeSse('message_delta', {
+              type: 'message_delta',
+              delta: { stop_reason: 'tool_use', stop_sequence: null },
+              usage: { output_tokens: 11 },
+            });
+            writeSse('message_stop', { type: 'message_stop' });
+            res.end();
+            return;
+          }
+
+          const messages = payload.messages as Item[];
+          const lastBlocks = (messages.at(-1)?.content ?? []) as Item[];
+          const toolResult = String(lastBlocks[0]?.content ?? '');
+          writeSse('message_start', {
+            type: 'message_start',
+            message: {
+              id: 'msg-s2',
+              type: 'message',
+              role: 'assistant',
+              model: 'test-claude',
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 55, output_tokens: 1 },
+            },
+          });
+          writeSse('content_block_start', {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          });
+          writeSse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: 'Claude流式:' },
+          });
+          writeSse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: toolResult },
+          });
+          writeSse('content_block_stop', { type: 'content_block_stop', index: 0 });
+          writeSse('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 19 },
+          });
+          writeSse('message_stop', { type: 'message_stop' });
+          res.end();
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (callCount === 1) {
+          res.end(
+            JSON.stringify({
+              id: 'msg-1',
+              type: 'message',
+              role: 'assistant',
+              model: 'test-claude',
+              content: [{ type: 'tool_use', id: 'tu-1', name: 'runtime_version', input: {} }],
+              stop_reason: 'tool_use',
+              stop_sequence: null,
+              usage: { input_tokens: 20, output_tokens: 10 },
+            }),
+          );
+          return;
+        }
+        const messages = payload.messages as Item[];
+        const lastBlocks = (messages.at(-1)?.content ?? []) as Item[];
+        const toolResult = String(lastBlocks[0]?.content ?? '');
+        res.end(
+          JSON.stringify({
+            id: 'msg-2',
+            type: 'message',
+            role: 'assistant',
+            model: 'test-claude',
+            content: [{ type: 'text', text: 'Claude:' + toolResult }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 30, output_tokens: 14 },
+          }),
+        );
+      },
+      async (baseUrl) => {
+        const agent = new Agent(
+          'anthropic',
+          client('anthropic', {
+            baseURL: baseUrl,
+            apiKey: 'test-key',
+            model: 'test-claude',
+            maxRetries: 0,
+          }),
+          { workspaceRoot: workspace },
+        );
+
+        const nonStream = await agent.send('查版本');
+        assert.equal(nonStream, 'Claude:' + process.versions.node);
+
+        const streamed: string[] = [];
+        const streamReply = await agent.send('流式查版本', (part) => {
+          streamed.push(part);
+        });
+        assert.equal(streamReply, 'Claude流式:' + process.versions.node);
+        assert.deepEqual(streamed, ['Claude流式:', process.versions.node]);
+
+        const usage = agent.getUsage();
+        assert.equal(usage.requests, 4);
+        assert.equal(usage.inputTokens, 150);
+        assert.equal(usage.outputTokens, 54);
+        assert.equal(usage.totalTokens, 204);
+      },
+    );
+  });
+});
+
+await test('resolveClientConfig：CLI / 环境变量 / 默认值优先级、云端密钥隔离与 URL 归一化', () => {
+  const cloudEnv: NodeJS.ProcessEnv = {
+    OPENAI_BASE_URL: 'https://cloud.openai.example/v1',
+    OPENAI_MODEL: 'gpt-cloud',
+    OPENAI_API_KEY: 'sk-cloud-openai',
+    ANTHROPIC_BASE_URL: 'https://cloud.anthropic.example/v1',
+    ANTHROPIC_MESSAGES_URL: 'https://legacy.anthropic.example/v1/messages',
+    ANTHROPIC_MODEL: 'claude-cloud',
+    ANTHROPIC_API_KEY: 'sk-cloud-anthropic',
+  };
+
+  // 1. --local 默认预设为 Splash，且与云端环境变量（含 API Key）严格隔离
+  const splashChat = resolveClientConfig('chat', { local: true }, cloudEnv);
+  assert.equal(splashChat.baseURL, DEFAULT_LOCAL_BASE_URL);
+  assert.equal(splashChat.model, DEFAULT_LOCAL_MODEL);
+  assert.equal(splashChat.apiKey, DEFAULT_LOCAL_API_KEY);
+
+  const splashResponses = resolveClientConfig('responses', { local: true }, cloudEnv);
+  assert.equal(splashResponses.baseURL, 'http://127.0.0.1:18354/v1');
+  assert.equal(splashResponses.model, 'local/qwen4');
+  assert.equal(splashResponses.apiKey, 'local');
+
+  const splashAnthropic = resolveClientConfig('anthropic', { local: true }, cloudEnv);
+  assert.equal(splashAnthropic.baseURL, 'http://127.0.0.1:18354');
+  assert.equal(splashAnthropic.model, 'local/qwen4');
+  assert.equal(splashAnthropic.apiKey, 'local');
+
+  // 2. --local 模式下 LOCAL_* 环境变量优先于 Splash 默认值；空白字符串回退到默认值
+  const ollamaEnv: NodeJS.ProcessEnv = {
+    ...cloudEnv,
+    LOCAL_BASE_URL: 'http://127.0.0.1:11434/v1/',
+    LOCAL_MODEL: 'qwen2.5:14b',
+    LOCAL_API_KEY: 'ollama-key',
+  };
+  const ollamaChat = resolveClientConfig('chat', { local: true }, ollamaEnv);
+  assert.equal(ollamaChat.baseURL, 'http://127.0.0.1:11434/v1');
+  assert.equal(ollamaChat.model, 'qwen2.5:14b');
+  assert.equal(ollamaChat.apiKey, 'ollama-key');
+
+  const ollamaAnthropic = resolveClientConfig('anthropic', { local: true }, ollamaEnv);
+  assert.equal(ollamaAnthropic.baseURL, 'http://127.0.0.1:11434');
+  assert.equal(ollamaAnthropic.model, 'qwen2.5:14b');
+  assert.equal(ollamaAnthropic.apiKey, 'ollama-key');
+
+  const blankLocalEnv: NodeJS.ProcessEnv = {
+    ...cloudEnv,
+    LOCAL_BASE_URL: '   ',
+    LOCAL_MODEL: '',
+    LOCAL_API_KEY: ' ',
+  };
+  const blankFallback = resolveClientConfig('chat', { local: true }, blankLocalEnv);
+  assert.equal(blankFallback.baseURL, DEFAULT_LOCAL_BASE_URL);
+  assert.equal(blankFallback.model, DEFAULT_LOCAL_MODEL);
+  assert.equal(blankFallback.apiKey, DEFAULT_LOCAL_API_KEY);
+
+  // 3. CLI / 显式参数优先于 LOCAL_* 环境变量
+  const cliOverridesLocal = resolveClientConfig(
+    'chat',
+    {
+      local: true,
+      baseURL: 'http://127.0.0.1:1234/v1',
+      model: 'qwen2.5-coder-7b',
+      apiKey: 'lm-studio',
+    },
+    ollamaEnv,
+  );
+  assert.equal(cliOverridesLocal.baseURL, 'http://127.0.0.1:1234/v1');
+  assert.equal(cliOverridesLocal.model, 'qwen2.5-coder-7b');
+  assert.equal(cliOverridesLocal.apiKey, 'lm-studio');
+
+  // 4. URL 归一化：裸主机自动补 /v1（OpenAI）、去掉末尾 /v1 或 /v1/messages（Anthropic）
+  assert.equal(
+    resolveClientConfig('chat', { local: true, baseURL: 'http://127.0.0.1:11434' }, {}).baseURL,
+    'http://127.0.0.1:11434/v1',
+  );
+  assert.equal(
+    resolveClientConfig('responses', { local: true, baseURL: 'http://127.0.0.1:8000/v1/responses/' }, {}).baseURL,
+    'http://127.0.0.1:8000/v1',
+  );
+  assert.equal(
+    resolveClientConfig('chat', { local: true, baseURL: 'http://127.0.0.1:18354/v1/chat/completions' }, {}).baseURL,
+    'http://127.0.0.1:18354/v1',
+  );
+  assert.equal(
+    resolveClientConfig('anthropic', { local: true, baseURL: 'http://127.0.0.1:1234/v1' }, {}).baseURL,
+    'http://127.0.0.1:1234',
+  );
+  assert.equal(
+    resolveClientConfig('anthropic', { local: true, baseURL: 'http://127.0.0.1:8000/v1/messages/' }, {}).baseURL,
+    'http://127.0.0.1:8000',
+  );
+  assert.equal(
+    resolveClientConfig('anthropic', { local: true, baseURL: 'https://proxy.example.com/anthropic/v1/messages' }, {}).baseURL,
+    'https://proxy.example.com/anthropic',
+  );
+
+  // 5. 非 local 模式：CLI > 云端环境变量，且忽略 LOCAL_* 环境变量
+  const mixedEnv: NodeJS.ProcessEnv = {
+    ...cloudEnv,
+    LOCAL_BASE_URL: 'http://127.0.0.1:11434/v1',
+    LOCAL_MODEL: 'local-ignored',
+    LOCAL_API_KEY: 'local-ignored',
+  };
+  const cloudChat = resolveClientConfig('chat', {}, mixedEnv);
+  assert.equal(cloudChat.baseURL, 'https://cloud.openai.example/v1');
+  assert.equal(cloudChat.model, 'gpt-cloud');
+  assert.equal(cloudChat.apiKey, 'sk-cloud-openai');
+
+  const cloudChatCli = resolveClientConfig(
+    'chat',
+    { baseURL: 'https://custom.openai.example/api/v1/', model: 'gpt-override' },
+    mixedEnv,
+  );
+  assert.equal(cloudChatCli.baseURL, 'https://custom.openai.example/api/v1');
+  assert.equal(cloudChatCli.model, 'gpt-override');
+
+  const cloudAnthropic = resolveClientConfig('anthropic', {}, mixedEnv);
+  assert.equal(cloudAnthropic.baseURL, 'https://cloud.anthropic.example');
+  assert.equal(cloudAnthropic.model, 'claude-cloud');
+  assert.equal(cloudAnthropic.apiKey, 'sk-cloud-anthropic');
+
+  const legacyAnthropic = resolveClientConfig(
+    'anthropic',
+    {},
+    {
+      ANTHROPIC_MESSAGES_URL: 'https://legacy.anthropic.example/v1/messages',
+      ANTHROPIC_MODEL: 'claude-legacy',
+      ANTHROPIC_API_KEY: 'sk-legacy',
+    },
+  );
+  assert.equal(legacyAnthropic.baseURL, 'https://legacy.anthropic.example');
+
+  assert.throws(
+    () => resolveClientConfig('chat', {}, { LOCAL_MODEL: 'x', LOCAL_API_KEY: 'y' }),
+    /OPENAI_MODEL/,
+  );
+  assert.throws(
+    () => resolveClientConfig('anthropic', {}, { LOCAL_MODEL: 'x', LOCAL_API_KEY: 'y' }),
+    /ANTHROPIC_MODEL/,
+  );
+});
+
+await test('Anthropic 本地模式自动剥离 /v1 并隔离云端密钥发送真实请求', async () => {
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-should-not-leak';
+  try {
+    await withMockServer(
+      (req, res, payload) => {
+        assert.equal(req.url, '/v1/messages');
+        assert.equal(req.headers.authorization, 'Bearer local');
+        assert.equal(req.headers['x-api-key'], undefined);
+        assert.equal(payload.model, 'local/custom-model');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'msg-local',
+            type: 'message',
+            role: 'assistant',
+            model: 'local/custom-model',
+            content: [{ type: 'text', text: 'ok-local' }],
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+            usage: { input_tokens: 5, output_tokens: 2 },
+          }),
+        );
+      },
+      async (baseUrl) => {
+        const complete = client('anthropic', {
+          local: true,
+          baseURL: baseUrl + '/v1',
+          model: 'local/custom-model',
+          maxRetries: 0,
+        });
+        const reply = await complete([{ role: 'user', content: 'ping' }]);
+        assert.equal(reply.text, 'ok-local');
+      },
+    );
+  } finally {
+    if (prevAnthropicKey === undefined) {
+      delete process.env.ANTHROPIC_API_KEY;
+    } else {
+      process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+    }
+  }
+});
+
+await test('官方 SDK 错误被格式化为友好的 APIError 信息', async () => {
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'invalid api key' } }));
+    },
+    async (baseUrl) => {
+      const openaiClient = client('chat', {
+        baseURL: baseUrl + '/v1',
+        apiKey: 'bad-key',
+        model: 'test-model',
+        maxRetries: 0,
+      });
+      await assert.rejects(
+        openaiClient([{ role: 'user', content: 'hi' }]),
+        /OpenAI API 错误 \[401\/authentication_error\]/,
+      );
+
+      const anthropicClient = client('anthropic', {
+        baseURL: baseUrl,
+        apiKey: 'bad-key',
+        model: 'test-claude',
+        maxRetries: 0,
+      });
+      await assert.rejects(
+        anthropicClient([{ role: 'user', content: 'hi' }]),
+        /Anthropic API 错误 \[401\/authentication_error\]/,
+      );
+    },
+  );
 });
 
 for (const protocol of ['chat', 'responses', 'anthropic'] as const) {
   await test('Splash ' + protocol, { skip: process.env.SPLASH_TEST !== '1' }, async () => {
-    let complete = client(protocol, true);
+    let complete = client(protocol, { local: true });
     let verified = false;
     const agent = new Agent(protocol, (history, emit) => {
       const last = history.at(-1);
@@ -356,7 +1073,7 @@ for (const protocol of ['chat', 'responses', 'anthropic'] as const) {
     assert.ok(pieces.length > 1 && pieces.join('').endsWith(first));
 
     pieces = [];
-    complete = client(protocol, true, true);
+    complete = client(protocol, { local: true, requireTool: true });
     await agent.send(
       '请立即调用名为 runtime_version 的工具，参数是 {}。只回答工具实际返回的版本字符串，禁止推测。',
       (part) => {
@@ -366,7 +1083,7 @@ for (const protocol of ['chat', 'responses', 'anthropic'] as const) {
     assert.ok(verified, '没有收到真实工具结果');
     assert.ok(pieces.join('').includes(process.versions.node));
 
-    complete = client(protocol, true);
+    complete = client(protocol, { local: true });
     assert.match(await agent.send('仅回答最初的项目代号。'), /MANGO-725/);
   });
 }

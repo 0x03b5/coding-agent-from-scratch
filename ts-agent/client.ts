@@ -1,218 +1,393 @@
-import { createInterface } from 'node:readline';
-import { Readable } from 'node:stream';
-import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import Anthropic from '@anthropic-ai/sdk';
+import type { Message, MessageParam, Tool as AnthropicTool } from '@anthropic-ai/sdk/resources/messages';
+import OpenAI from 'openai';
+import type {
+  ChatCompletion,
+  ChatCompletionFunctionTool,
+  ChatCompletionMessageParam,
+} from 'openai/resources/chat/completions';
+import type {
+  FunctionTool as ResponsesFunctionTool,
+  Response as OpenAIResponse,
+  ResponseInput,
+} from 'openai/resources/responses/responses';
 import { system } from './agent.ts';
-import type { Call, Complete, Emit, Item, Protocol, Reply } from './agent.ts';
+import type { Call, Complete, Emit, Item, Protocol, Reply, Usage } from './agent.ts';
 import { toolDefinitions } from './tools.ts';
 
-// 只在供应商 JSON 边界处理动态字段，离开适配器后统一为 Reply。
-type Wire = Record<string, any>;
+export const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_LOCAL_BASE_URL = 'http://127.0.0.1:18354/v1';
+export const DEFAULT_LOCAL_MODEL = 'local/qwen4';
+export const DEFAULT_LOCAL_API_KEY = 'local';
 
-export const paths: Record<Protocol, string> = {
-  chat: 'chat/completions',
-  responses: 'responses',
-  anthropic: 'messages',
+export const protocols: readonly Protocol[] = ['chat', 'responses', 'anthropic'];
+
+export type ClientConfig = {
+  local?: boolean;
+  requireTool?: boolean;
+  timeoutMs?: number;
+  maxRetries?: number;
+  baseURL?: string;
+  apiKey?: string;
+  model?: string;
 };
 
-export function body(protocol: Protocol, history: readonly Item[], model: string, stream: boolean): Item {
-  const base = { model, stream };
-  switch (protocol) {
-    case 'chat':
-      return {
-        ...base,
-        messages: [{ role: 'system', content: system }, ...history],
-        tools: toolDefinitions.map((tool) => ({
-          type: 'function',
-          function: {
-            name: tool.name,
-            description: tool.description,
-            parameters: tool.parameters,
-          },
-        })),
-      };
-    case 'responses':
-      return {
-        ...base,
-        input: history,
-        instructions: system,
-        store: false,
-        include: ['reasoning.encrypted_content'],
-        tools: toolDefinitions.map((tool) => ({
-          type: 'function',
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
-        })),
-      };
-    case 'anthropic':
-      return {
-        ...base,
-        system,
-        messages: history,
-        max_tokens: 2048,
-        tools: toolDefinitions.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          input_schema: tool.parameters,
-        })),
-      };
+export type ResolvedClientConfig = {
+  protocol: Protocol;
+  local: boolean;
+  baseURL?: string;
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+  maxRetries: number;
+  requireTool: boolean;
+};
+
+function parseJsonObject(raw: string): Item {
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('工具参数必须是 JSON 对象');
   }
+  return parsed as Item;
 }
 
-function toolChoice(protocol: Protocol): Item {
-  switch (protocol) {
-    case 'chat':
-      return { type: 'function', function: { name: 'runtime_version' } };
-    case 'responses':
-      return { type: 'function', name: 'runtime_version' };
-    case 'anthropic':
-      return { type: 'tool', name: 'runtime_version' };
-  }
-}
-
-export function parse(protocol: Protocol, data: Wire): Reply {
-  let text = '';
-  let items: Item[];
-  const calls: Call[] = [];
-
-  switch (protocol) {
-    case 'chat': {
-      const choice = data.choices[0];
-      const message = choice.message;
-      items = [message];
-      text = message.content ?? '';
-      for (const call of message.tool_calls ?? []) {
-        calls.push({
-          id: call.id,
-          name: call.function.name,
-          args: JSON.parse(call.function.arguments),
-        });
-      }
-      const expectedReason = calls.length > 0 ? 'tool_calls' : 'stop';
-      if (choice.finish_reason !== expectedReason) {
-        throw new Error('Chat 回复不完整');
-      }
-      break;
-    }
-    case 'responses': {
-      if (data.status !== 'completed') {
-        throw new Error('Responses 回复不完整');
-      }
-      items = data.output;
-      for (const item of data.output) {
-        if (item.type === 'message') {
-          for (const part of item.content) {
-            text += part.text ?? part.refusal ?? '';
-          }
-        } else if (item.type === 'function_call') {
-          calls.push({
-            id: item.call_id,
-            name: item.name,
-            args: JSON.parse(item.arguments),
-          });
-        }
-      }
-      break;
-    }
-    case 'anthropic': {
-      items = [{ role: 'assistant', content: data.content }];
-      for (const part of data.content) {
-        if (part.type === 'text') {
-          text += part.text;
-        }
-        if (part.type === 'tool_use') {
-          calls.push({ id: part.id, name: part.name, args: part.input });
-        }
-      }
-      const expectedReason = calls.length > 0 ? 'tool_use' : 'end_turn';
-      if (data.stop_reason !== expectedReason) {
-        throw new Error('Anthropic 回复不完整');
-      }
-      break;
-    }
-  }
-
+function validateCalls(calls: readonly Call[]): void {
   for (const call of calls) {
     const validArgs = call.args !== null && typeof call.args === 'object' && !Array.isArray(call.args);
     if (!call.id || !call.name || !validArgs) {
       throw new Error('工具调用不完整');
     }
   }
-  return { text, calls, items };
 }
 
-// 逐行解码 UTF-8。SSE 的空行才表示一条事件结束，不能以 TCP 分包为准。
-async function* events(source: Readable): AsyncGenerator<Wire> {
-  const lines = createInterface({ input: source, crlfDelay: Infinity });
-  let data: string[] = [];
-  try {
-    for await (const line of lines) {
-      if (line.startsWith('data:')) {
-        data.push(line.slice(5).trimStart());
-        continue;
-      }
-      // 还没读到空行，或者当前事件没有 data 字段，继续读取下一行。
-      if (line !== '' || data.length === 0) {
-        continue;
-      }
-      const payload = data.join('\n');
-      data = [];
-      if (payload === '[DONE]') {
-        return;
-      }
-      const event = JSON.parse(payload);
-      if (event.error || event.type === 'error') {
-        throw new Error('模型流返回错误');
-      }
-      yield event;
-    }
-    throw new Error('流在完成事件前断开');
-  } finally {
-    lines.close();
-    source.destroy();
+function makeUsage(inputTokens: number, outputTokens: number, totalTokens?: number): Usage {
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: totalTokens ?? (inputTokens + outputTokens),
+  };
+}
+
+// 统一格式化官方 SDK 抛出的 APIError，保留底层 cause 方便调试。
+function rethrowApiError(error: unknown): never {
+  if (error instanceof OpenAI.APIError) {
+    const status = error.status !== undefined ? String(error.status) : 'network';
+    const detail = error.type ?? error.code;
+    const tag = detail ? `${status}/${detail}` : status;
+    throw new Error(`OpenAI API 错误 [${tag}]: ${error.message}`, { cause: error });
   }
+  if (error instanceof Anthropic.APIError) {
+    const status = error.status !== undefined ? String(error.status) : 'network';
+    const tag = error.type ? `${status}/${error.type}` : status;
+    const message = error.apiMessage ?? error.message;
+    throw new Error(`Anthropic API 错误 [${tag}]: ${message}`, { cause: error });
+  }
+  if (error instanceof Error) {
+    throw error;
+  }
+  throw new Error(String(error));
 }
 
-async function chatStream(stream: AsyncIterable<Wire>, emit: Emit): Promise<Reply> {
-  const pending = new Map<number, Wire>();
-  const message: Wire = { role: 'assistant', content: '' };
-  let finishReason: string | undefined;
+function shouldForceTool(requireTool: boolean, history: readonly Item[]): boolean {
+  const last = history.at(-1);
+  // 只约束用户提问后的第一次请求，工具回填之后仍可正常结束。
+  return requireTool && last?.role === 'user' && typeof last.content === 'string';
+}
 
-  for await (const event of stream) {
-    const choice = event.choices?.[0];
+function buildChatTools(): ChatCompletionFunctionTool[] {
+  return toolDefinitions.map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  }));
+}
+
+function buildResponsesTools(): ResponsesFunctionTool[] {
+  return toolDefinitions.map((tool) => ({
+    type: 'function',
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+    strict: false,
+  }));
+}
+
+function buildAnthropicTools(): AnthropicTool[] {
+  return toolDefinitions.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    input_schema: tool.parameters as AnthropicTool['input_schema'],
+  }));
+}
+
+function parseChatCompletion(completion: ChatCompletion, durationMs: number): Reply {
+  const choice = completion.choices[0];
+  if (!choice) {
+    throw new Error('Chat 回复缺少 choices');
+  }
+  const message = choice.message;
+  const text = message.content ?? '';
+  const calls: Call[] = [];
+  for (const toolCall of message.tool_calls ?? []) {
+    if (toolCall.type !== 'function') {
+      continue;
+    }
+    calls.push({
+      id: toolCall.id,
+      name: toolCall.function.name,
+      args: parseJsonObject(toolCall.function.arguments),
+    });
+  }
+  const expectedReason = calls.length > 0 ? 'tool_calls' : 'stop';
+  if (choice.finish_reason !== expectedReason) {
+    throw new Error('Chat 回复不完整');
+  }
+  validateCalls(calls);
+
+  const usage = completion.usage
+    ? makeUsage(
+      completion.usage.prompt_tokens,
+      completion.usage.completion_tokens,
+      completion.usage.total_tokens,
+    )
+    : undefined;
+  return {
+    text,
+    calls,
+    items: [message as unknown as Item],
+    usage,
+    durationMs,
+  };
+}
+
+function parseResponsesResult(response: OpenAIResponse, durationMs: number): Reply {
+  if (response.status !== 'completed') {
+    throw new Error('Responses 回复不完整');
+  }
+  let text = '';
+  const calls: Call[] = [];
+  for (const item of response.output) {
+    if (item.type === 'message') {
+      for (const part of item.content) {
+        if (part.type === 'output_text') {
+          text += part.text;
+        } else if (part.type === 'refusal') {
+          text += part.refusal;
+        }
+      }
+    } else if (item.type === 'function_call') {
+      calls.push({
+        id: item.call_id,
+        name: item.name,
+        args: parseJsonObject(item.arguments),
+      });
+    }
+  }
+  validateCalls(calls);
+
+  const usage = response.usage
+    ? makeUsage(
+      response.usage.input_tokens,
+      response.usage.output_tokens,
+      response.usage.total_tokens,
+    )
+    : undefined;
+  return {
+    text,
+    calls,
+    items: response.output as unknown as Item[],
+    usage,
+    durationMs,
+  };
+}
+
+function parseAnthropicMessage(message: Message, durationMs: number): Reply {
+  let text = '';
+  const calls: Call[] = [];
+  for (const block of message.content) {
+    if (block.type === 'text') {
+      text += block.text;
+    } else if (block.type === 'tool_use') {
+      calls.push({
+        id: block.id,
+        name: block.name,
+        args: block.input as Item,
+      });
+    }
+  }
+  const expectedReason = calls.length > 0 ? 'tool_use' : 'end_turn';
+  if (message.stop_reason !== expectedReason) {
+    throw new Error('Anthropic 回复不完整');
+  }
+  validateCalls(calls);
+
+  const usage = makeUsage(message.usage.input_tokens, message.usage.output_tokens);
+  return {
+    text,
+    calls,
+    items: [{ role: 'assistant', content: message.content }],
+    usage,
+    durationMs,
+  };
+}
+
+async function completeChat(
+  openai: OpenAI,
+  model: string,
+  history: readonly Item[],
+  forceTool: boolean,
+  emit?: Emit,
+): Promise<Reply> {
+  const startedAt = Date.now();
+  const messages = [
+    { role: 'system', content: system },
+    ...history,
+  ] as unknown as ChatCompletionMessageParam[];
+  const tools = buildChatTools();
+  const toolChoice = forceTool
+    ? ({ type: 'function', function: { name: 'runtime_version' } } as const)
+    : undefined;
+
+  if (!emit) {
+    const completion = await openai.chat.completions.create({
+      model,
+      messages,
+      tools,
+      tool_choice: toolChoice,
+    });
+    return parseChatCompletion(completion, Date.now() - startedAt);
+  }
+
+  // 官方 OpenAI SDK 负责 HTTP/SSE 分帧解析，此处只聚合文本、分片工具调用与 usage。
+  const stream = await openai.chat.completions.create({
+    model,
+    messages,
+    tools,
+    tool_choice: toolChoice,
+    stream: true,
+    stream_options: { include_usage: true },
+  });
+
+  let content = '';
+  let reasoningContent = '';
+  let finishReason: string | null = null;
+  let usage: Usage | undefined;
+  const pendingCalls = new Map<number, { id: string; name: string; arguments: string }>();
+
+  for await (const chunk of stream) {
+    if (chunk.usage) {
+      usage = makeUsage(
+        chunk.usage.prompt_tokens,
+        chunk.usage.completion_tokens,
+        chunk.usage.total_tokens,
+      );
+    }
+    const choice = chunk.choices[0];
     if (!choice) {
       continue;
     }
-    finishReason = choice.finish_reason ?? finishReason;
-    const delta = choice.delta ?? {};
-    if (delta.content) {
-      message.content += delta.content;
+    if (choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
+    const delta = choice.delta as Record<string, unknown>;
+    if (typeof delta.content === 'string' && delta.content.length > 0) {
+      content += delta.content;
       emit(delta.content);
     }
-    if (delta.reasoning_content) {
-      message.reasoning_content = (message.reasoning_content ?? '') + delta.reasoning_content;
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+      reasoningContent += delta.reasoning_content;
     }
-    // 一个工具调用可能拆成多个片段，先按 index 分组拼接，最后统一解析 JSON。
-    for (const fragment of delta.tool_calls ?? []) {
-      const index = fragment.index ?? 0;
-      const call = pending.get(index) ?? { type: 'function', function: { name: '', arguments: '' } };
+    for (const fragment of choice.delta.tool_calls ?? []) {
+      const index = fragment.index;
+      const existing = pendingCalls.get(index) ?? { id: '', name: '', arguments: '' };
       if (fragment.id) {
-        call.id = fragment.id;
+        existing.id = fragment.id;
       }
-      call.function.name += fragment.function?.name ?? '';
-      call.function.arguments += fragment.function?.arguments ?? '';
-      pending.set(index, call);
+      if (fragment.function?.name) {
+        existing.name += fragment.function.name;
+      }
+      if (fragment.function?.arguments) {
+        existing.arguments += fragment.function.arguments;
+      }
+      pendingCalls.set(index, existing);
     }
   }
 
-  if (pending.size > 0) {
-    const sortedEntries = [...pending.entries()].sort((a, b) => a[0] - b[0]);
-    message.tool_calls = sortedEntries.map((entry) => entry[1]);
+  const sortedEntries = [...pendingCalls.entries()].sort((a, b) => a[0] - b[0]);
+  const calls: Call[] = sortedEntries.map(([, entry]) => ({
+    id: entry.id,
+    name: entry.name,
+    args: parseJsonObject(entry.arguments),
+  }));
+  const expectedReason = calls.length > 0 ? 'tool_calls' : 'stop';
+  if (finishReason !== expectedReason) {
+    throw new Error('Chat 回复不完整');
   }
-  return parse('chat', { choices: [{ message, finish_reason: finishReason }] });
+  validateCalls(calls);
+
+  const assistantMessage: Item = { role: 'assistant', content };
+  if (reasoningContent.length > 0) {
+    assistantMessage.reasoning_content = reasoningContent;
+  }
+  if (sortedEntries.length > 0) {
+    assistantMessage.tool_calls = sortedEntries.map(([, entry]) => ({
+      id: entry.id,
+      type: 'function',
+      function: { name: entry.name, arguments: entry.arguments },
+    }));
+  }
+
+  return {
+    text: content,
+    calls,
+    items: [assistantMessage],
+    usage,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
-async function responsesStream(stream: AsyncIterable<Wire>, emit: Emit): Promise<Reply> {
+async function completeResponses(
+  openai: OpenAI,
+  model: string,
+  history: readonly Item[],
+  forceTool: boolean,
+  emit?: Emit,
+): Promise<Reply> {
+  const startedAt = Date.now();
+  const input = history as unknown as ResponseInput;
+  const tools = buildResponsesTools();
+  const toolChoice = forceTool
+    ? ({ type: 'function', name: 'runtime_version' } as const)
+    : undefined;
+
+  if (!emit) {
+    const response = await openai.responses.create({
+      model,
+      input,
+      instructions: system,
+      store: false,
+      include: ['reasoning.encrypted_content'],
+      tools,
+      tool_choice: toolChoice,
+    });
+    return parseResponsesResult(response, Date.now() - startedAt);
+  }
+
+  const stream = await openai.responses.create({
+    model,
+    input,
+    instructions: system,
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    tools,
+    tool_choice: toolChoice,
+    stream: true,
+  });
+
   let emitted = false;
   for await (const event of stream) {
     switch (event.type) {
@@ -222,141 +397,219 @@ async function responsesStream(stream: AsyncIterable<Wire>, emit: Emit): Promise
         emitted = true;
         break;
       case 'response.completed': {
-        // 完成事件已包含完整工具参数，不需要再拼接增量。
-        const reply = parse('responses', event.response);
+        const reply = parseResponsesResult(event.response, Date.now() - startedAt);
         if (!emitted && reply.text) {
           emit(reply.text);
         }
         return reply;
       }
       case 'response.failed':
-      case 'response.cancelled':
       case 'response.incomplete':
-        throw new Error(String(event.type));
+        throw new Error(event.type);
+      case 'error':
+        throw new Error(event.message || 'Responses 流返回错误');
     }
   }
   throw new Error('缺少 response.completed');
 }
 
-async function anthropicStream(stream: AsyncIterable<Wire>, emit: Emit): Promise<Reply> {
-  const content: Item[] = [];
-  let block: Wire | undefined;
-  let stopReason: string | undefined;
+async function completeAnthropic(
+  anthropic: Anthropic,
+  model: string,
+  history: readonly Item[],
+  forceTool: boolean,
+  emit?: Emit,
+): Promise<Reply> {
+  const startedAt = Date.now();
+  const messages = history as unknown as MessageParam[];
+  const tools = buildAnthropicTools();
+  const toolChoice = forceTool ? ({ type: 'tool', name: 'runtime_version' } as const) : undefined;
 
-  for await (const event of stream) {
-    if (typeof event.type === 'string' && event.type.startsWith('content_block_') && event.index !== content.length) {
-      throw new Error('内容块顺序错误');
-    }
-    switch (event.type) {
-      case 'content_block_start':
-        if (block) {
-          throw new Error('上一内容块未结束');
-        }
-        block = event.content_block;
-        if (block?.text) {
-          emit(block.text);
-        }
-        break;
-      case 'content_block_delta': {
-        if (!block) {
-          throw new Error('缺少内容块');
-        }
-        const delta = event.delta;
-        for (const key of ['text', 'partial_json', 'thinking', 'signature']) {
-          if (delta[key]) {
-            block[key] = (block[key] ?? '') + delta[key];
-          }
-        }
-        if (delta.text) {
-          emit(delta.text);
-        }
-        break;
-      }
-      case 'content_block_stop':
-        if (!block) {
-          throw new Error('缺少内容块');
-        }
-        if (block.partial_json) {
-          block.input = JSON.parse(block.partial_json);
-        }
-        delete block.partial_json;
-        content.push(block);
-        block = undefined;
-        break;
-      case 'message_delta':
-        stopReason = event.delta.stop_reason;
-        break;
-      case 'message_stop':
-        if (block) {
-          throw new Error('内容块未结束');
-        }
-        return parse('anthropic', { content, stop_reason: stopReason });
-    }
+  if (!emit) {
+    const message = await anthropic.messages.create({
+      model,
+      system,
+      max_tokens: 2048,
+      messages,
+      tools,
+      tool_choice: toolChoice,
+    });
+    return parseAnthropicMessage(message, Date.now() - startedAt);
   }
-  throw new Error('缺少 message_stop');
+
+  // Anthropic SDK 的 messages.stream 会自动组装内容块，finalMessage() 返回完整 Message。
+  const stream = anthropic.messages.stream({
+    model,
+    system,
+    max_tokens: 2048,
+    messages,
+    tools,
+    tool_choice: toolChoice,
+  });
+  stream.on('text', (delta) => {
+    emit(delta);
+  });
+  const message = await stream.finalMessage();
+  return parseAnthropicMessage(message, Date.now() - startedAt);
 }
 
-export function readStream(protocol: Protocol, source: Readable, emit: Emit): Promise<Reply> {
-  const stream = events(source);
-  switch (protocol) {
-    case 'chat':
-      return chatStream(stream, emit);
-    case 'responses':
-      return responsesStream(stream, emit);
-    case 'anthropic':
-      return anthropicStream(stream, emit);
-  }
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
-export function client(protocol: Protocol, local: boolean, requireTool = false): Complete {
-  const anthropic = protocol === 'anthropic';
-  const prefix = anthropic ? 'ANTHROPIC' : 'OPENAI';
-  const model = local ? 'local/qwen4' : process.env[prefix + '_MODEL'];
-  const key = local ? undefined : process.env[prefix + '_API_KEY'];
-  if (!model || (!local && !key)) {
-    throw new Error('请设置 ' + prefix + '_MODEL 和 ' + prefix + '_API_KEY');
-  }
+// Anthropic SDK 会自动拼接 /v1/messages，因此需要去掉末尾的 /v1/messages 或 /v1。
+function normalizeAnthropicBaseURL(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/v1(?:\/messages)?$/, '');
+}
 
-  const base = (process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
-  let url = base + '/' + paths[protocol];
+// OpenAI SDK 会直接拼接 /chat/completions 或 /responses：
+// 去掉多余的末尾路径，若只传了裸主机地址（如 http://127.0.0.1:11434）则自动补齐 /v1。
+function normalizeOpenAIBaseURL(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|responses)$/, '');
+  try {
+    const url = new URL(trimmed);
+    if (url.pathname === '' || url.pathname === '/') {
+      return `${trimmed}/v1`;
+    }
+  } catch {
+    // 非标准 URL 保持原样，交给 SDK 在请求阶段统一报错。
+  }
+  return trimmed;
+}
+
+function normalizeBaseURL(protocol: Protocol, raw: string): string {
+  return protocol === 'anthropic'
+    ? normalizeAnthropicBaseURL(raw)
+    : normalizeOpenAIBaseURL(raw);
+}
+
+/**
+ * 纯配置解析函数：优先级为 CLI/显式参数 > 环境变量 > 默认值。
+ * `--local` 模式与云端密钥（OPENAI_API_KEY / ANTHROPIC_API_KEY）严格隔离。
+ */
+export function resolveClientConfig(
+  protocol: Protocol,
+  config: ClientConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedClientConfig {
+  const local = config.local ?? false;
+  const requireTool = config.requireTool ?? false;
+  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxRetries = config.maxRetries ?? DEFAULT_MAX_RETRIES;
+
   if (local) {
-    url = 'http://127.0.0.1:18354/v1/' + paths[protocol];
-  } else if (anthropic) {
-    url = process.env.ANTHROPIC_MESSAGES_URL ?? 'https://api.anthropic.com/v1/messages';
+    const rawBaseURL =
+      nonEmpty(config.baseURL) ??
+      nonEmpty(env.LOCAL_BASE_URL) ??
+      DEFAULT_LOCAL_BASE_URL;
+    const model =
+      nonEmpty(config.model) ??
+      nonEmpty(env.LOCAL_MODEL) ??
+      DEFAULT_LOCAL_MODEL;
+    const apiKey =
+      nonEmpty(config.apiKey) ??
+      nonEmpty(env.LOCAL_API_KEY) ??
+      DEFAULT_LOCAL_API_KEY;
+    return {
+      protocol,
+      local,
+      baseURL: normalizeBaseURL(protocol, rawBaseURL),
+      apiKey,
+      model,
+      timeoutMs,
+      maxRetries,
+      requireTool,
+    };
   }
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (anthropic) {
-    headers['anthropic-version'] = '2023-06-01';
+  if (protocol === 'anthropic') {
+    const model = nonEmpty(config.model) ?? nonEmpty(env.ANTHROPIC_MODEL);
+    const apiKey = nonEmpty(config.apiKey) ?? nonEmpty(env.ANTHROPIC_API_KEY);
+    if (!model || !apiKey) {
+      throw new Error('请设置 ANTHROPIC_MODEL 和 ANTHROPIC_API_KEY');
+    }
+    const rawBaseURL =
+      nonEmpty(config.baseURL) ??
+      nonEmpty(env.ANTHROPIC_BASE_URL) ??
+      nonEmpty(env.ANTHROPIC_MESSAGES_URL);
+    return {
+      protocol,
+      local,
+      baseURL: rawBaseURL ? normalizeAnthropicBaseURL(rawBaseURL) : undefined,
+      apiKey,
+      model,
+      timeoutMs,
+      maxRetries,
+      requireTool,
+    };
   }
-  if (key) {
-    headers[anthropic ? 'x-api-key' : 'Authorization'] = anthropic ? key : 'Bearer ' + key;
+
+  const model = nonEmpty(config.model) ?? nonEmpty(env.OPENAI_MODEL);
+  const apiKey = nonEmpty(config.apiKey) ?? nonEmpty(env.OPENAI_API_KEY);
+  if (!model || !apiKey) {
+    throw new Error('请设置 OPENAI_MODEL 和 OPENAI_API_KEY');
   }
+  const rawBaseURL = nonEmpty(config.baseURL) ?? nonEmpty(env.OPENAI_BASE_URL);
+  return {
+    protocol,
+    local,
+    baseURL: rawBaseURL ? normalizeOpenAIBaseURL(rawBaseURL) : undefined,
+    apiKey,
+    model,
+    timeoutMs,
+    maxRetries,
+    requireTool,
+  };
+}
+
+export function client(protocol: Protocol, config: ClientConfig = {}): Complete {
+  const resolved = resolveClientConfig(protocol, config);
+
+  if (resolved.protocol === 'anthropic') {
+    const anthropic = new Anthropic({
+      apiKey: resolved.apiKey,
+      baseURL: resolved.baseURL,
+      timeout: resolved.timeoutMs,
+      maxRetries: resolved.maxRetries,
+    });
+    return async (history, emit) => {
+      try {
+        return await completeAnthropic(
+          anthropic,
+          resolved.model,
+          history,
+          shouldForceTool(resolved.requireTool, history),
+          emit,
+        );
+      } catch (error) {
+        rethrowApiError(error);
+      }
+    };
+  }
+
+  const openai = new OpenAI({
+    apiKey: resolved.apiKey,
+    baseURL: resolved.baseURL,
+    timeout: resolved.timeoutMs,
+    maxRetries: resolved.maxRetries,
+  });
 
   return async (history, emit) => {
-    const payload = body(protocol, history, model, emit !== undefined);
-    const last = history.at(-1);
-    // 只约束用户提问后的第一次请求，工具回填之后仍可正常结束。
-    if (requireTool && last?.role === 'user' && typeof last.content === 'string') {
-      payload.tool_choice = toolChoice(protocol);
+    const forceTool = shouldForceTool(resolved.requireTool, history);
+    try {
+      if (resolved.protocol === 'chat') {
+        return await completeChat(openai, resolved.model, history, forceTool, emit);
+      }
+      return await completeResponses(openai, resolved.model, history, forceTool, emit);
+    } catch (error) {
+      rethrowApiError(error);
     }
-
-    const response = await fetch(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(300_000),
-      headers: { ...headers, Accept: emit ? 'text/event-stream' : 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new Error('HTTP ' + response.status);
-    }
-    if (emit) {
-      const nodeStream = Readable.fromWeb(response.body as WebReadableStream);
-      return readStream(protocol, nodeStream, emit);
-    }
-    const data = (await response.json()) as Wire;
-    return parse(protocol, data);
   };
 }
