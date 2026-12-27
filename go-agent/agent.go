@@ -2,33 +2,18 @@ package main
 
 import (
 	"errors"
-	"io"
-	"os"
-	"runtime"
+	"fmt"
 	"slices"
 	"strings"
 )
 
 const (
-	systemPrompt = "你是编程助手。查询本机信息时必须调用 command 工具。查询运行时版本时传入 command=runtime_version，按工具返回的完整版本回答，不要猜测。"
-	description  = "list_files 列出当前目录最多 50 个非隐藏条目；runtime_version 查询 Go 版本。"
-	maxSteps     = 8
+	systemPrompt = "你是编程助手，可使用工作目录内的工具协助完成任务：runtime_version（查询 Go 版本）、list_files（列目录）、read_file（读文件）、write_file（写文件）、edit_file（精确编辑文件）、shell（执行命令）。查询本机或文件信息时必须调用对应工具，不要猜测；若用户拒绝了某次高风险工具调用，请尊重拒绝并给出清晰说明或替代建议。"
+	maxSteps     = 12
 )
 
 // Object 类似 Java 的 Map<String, Object>，用来保存协议原始字段。
 type Object = map[string]any
-
-var schema = Object{
-	"type":                 "object",
-	"required":             []string{"command"},
-	"additionalProperties": false,
-	"properties": Object{
-		"command": Object{
-			"type": "string",
-			"enum": []string{"list_files", "runtime_version"},
-		},
-	},
-}
 
 // Call 表示模型发起的一次工具调用请求。
 type Call struct {
@@ -44,18 +29,46 @@ type Reply struct {
 	Items []Object
 }
 
+// ApprovalDecision 表示审批结果，类似 Java 的枚举。
+type ApprovalDecision string
+
+const (
+	AllowOnce    ApprovalDecision = "allow_once"
+	AllowSession ApprovalDecision = "allow_session"
+	Deny         ApprovalDecision = "deny"
+)
+
+// ApprovalRequest 封装一次需要审批的工具调用上下文，交给 Approver 决策。
+type ApprovalRequest struct {
+	ToolName string
+	Risk     RiskLevel
+	Summary  string
+	Args     Object
+}
+
 // Emit 对应 Java 的 Consumer<String>，nil 表示一次性返回完整回答。
 type Emit func(string)
 type Complete func([]Object, Emit) (Reply, error)
 
+// Approver 对应 Java 的 Function<ApprovalRequest, ApprovalDecision>。
+// 当为 nil 时，遵循 fail-closed 原则，默认拒绝所有非只读工具调用。
+type Approver func(ApprovalRequest) ApprovalDecision
+
 // 一个 Agent 只处理一个串行会话。Items 保留供应商原生消息结构。
 type Agent struct {
-	Protocol string
-	Complete Complete
-	history  []Object
+	Protocol        string
+	Complete        Complete
+	WorkspaceRoot   string
+	Approver        Approver
+	history         []Object
+	sessionApproved map[string]bool
 }
 
-func (a *Agent) Reset() { a.history = nil }
+// Reset 清空多轮对话历史以及本会话已记住的自动审批授权。
+func (a *Agent) Reset() {
+	a.history = nil
+	a.sessionApproved = nil
+}
 
 func (a *Agent) Send(question string, emit Emit) (string, error) {
 	if strings.TrimSpace(question) == "" {
@@ -84,56 +97,49 @@ func (a *Agent) Send(question string, emit Emit) (string, error) {
 			// 已到最后一步，不再执行无后续模型可消费的工具调用。
 			break
 		}
-		pending = append(pending, toolResults(a.Protocol, reply.Calls)...)
+		pending = append(pending, a.toolResults(reply.Calls)...)
 	}
-	return "", errors.New("已达到 8 次模型调用上限")
+	return "", fmt.Errorf("已达到 %d 次模型调用上限", maxSteps)
 }
 
-// 只接受两个固定的只读操作，模型输入不进入 shell。
-func execute(c Call) (string, bool) {
-	if c.Name != "command" || len(c.Args) != 1 {
-		return "未知工具或参数无效", true
+// executeWithApproval 先做风险与审批检查，再在工作目录沙箱内执行工具。
+func (a *Agent) executeWithApproval(call Call) (string, bool) {
+	def, ok := findTool(call.Name)
+	if !ok {
+		return "未知工具: " + call.Name, true
 	}
-	switch c.Args["command"] {
-	case "runtime_version":
-		return runtime.Version(), false
-	case "list_files":
-		dir, err := os.Open(".")
-		if err != nil {
-			return "读取目录失败", true
+	if def.Risk != RiskReadOnly && !a.sessionApproved[call.Name] {
+		// fail-closed：未提供 Approver 时一律拒绝非只读工具。
+		decision := Deny
+		if a.Approver != nil {
+			decision = a.Approver(ApprovalRequest{
+				ToolName: call.Name,
+				Risk:     def.Risk,
+				Summary:  summarizeCall(call),
+				Args:     call.Args,
+			})
 		}
-		// defer 类似 Java 的 try-with-resources，函数返回时自动关闭目录句柄。
-		defer func() { _ = dir.Close() }()
-		var names []string
-		for len(names) < 50 {
-			batch, err := dir.Readdirnames(50 - len(names))
-			for _, name := range batch {
-				if !strings.HasPrefix(name, ".") {
-					names = append(names, name)
-				}
+		switch decision {
+		case AllowOnce:
+			// 仅放行当前这一次调用
+		case AllowSession:
+			if a.sessionApproved == nil {
+				a.sessionApproved = map[string]bool{}
 			}
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return "读取目录失败", true
-			}
+			a.sessionApproved[call.Name] = true
+		default:
+			// 拒绝后绝不执行工具，把清晰原因作为错误工具结果回传给模型，让 Agent Loop 优雅继续。
+			return "用户拒绝了本次工具调用（" + call.Name + "）", true
 		}
-		if len(names) == 0 {
-			return "（空目录）", false
-		}
-		slices.Sort(names)
-		return strings.Join(names, ", "), false
-	default:
-		return "不支持的 command", true
 	}
+	return executeTool(a.WorkspaceRoot, call)
 }
 
-func toolResults(protocol string, calls []Call) []Object {
+func (a *Agent) toolResults(calls []Call) []Object {
 	var items []Object
 	for _, call := range calls {
-		text, failed := execute(call)
-		switch protocol {
+		text, failed := a.executeWithApproval(call)
+		switch a.Protocol {
 		case "chat":
 			items = append(items, Object{"role": "tool", "tool_call_id": call.ID, "content": text})
 		case "responses":
@@ -142,7 +148,7 @@ func toolResults(protocol string, calls []Call) []Object {
 			items = append(items, Object{"type": "tool_result", "tool_use_id": call.ID, "content": text, "is_error": failed})
 		}
 	}
-	if protocol == "anthropic" {
+	if a.Protocol == "anthropic" {
 		return []Object{{"role": "user", "content": items}}
 	}
 	return items

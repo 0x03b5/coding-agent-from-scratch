@@ -69,37 +69,57 @@ func configure(protocol string, local bool) (Client, error) {
 
 func (c Client) body(history []Object, stream bool) Object {
 	b := Object{"model": c.Model, "stream": stream}
-	tool := Object{"name": "command", "description": description}
+	tools := make([]Object, 0, len(allTools))
 	switch c.Protocol {
 	case "chat":
 		b["messages"] = append([]Object{{"role": "system", "content": systemPrompt}}, history...)
-		tool["parameters"] = schema
-		tool = Object{"type": "function", "function": tool}
+		for _, def := range allTools {
+			tools = append(tools, Object{
+				"type": "function",
+				"function": Object{
+					"name":        def.Name,
+					"description": def.Description,
+					"parameters":  def.Schema,
+				},
+			})
+		}
 	case "responses":
 		b["input"] = history
 		b["instructions"] = systemPrompt
 		b["store"] = false
 		b["include"] = []string{"reasoning.encrypted_content"}
-		tool["type"] = "function"
-		tool["parameters"] = schema
+		for _, def := range allTools {
+			tools = append(tools, Object{
+				"type":        "function",
+				"name":        def.Name,
+				"description": def.Description,
+				"parameters":  def.Schema,
+			})
+		}
 	case "anthropic":
 		b["messages"] = history
 		b["system"] = systemPrompt
 		b["max_tokens"] = 2048
-		tool["input_schema"] = schema
+		for _, def := range allTools {
+			tools = append(tools, Object{
+				"name":         def.Name,
+				"description":  def.Description,
+				"input_schema": def.Schema,
+			})
+		}
 	}
-	b["tools"] = []Object{tool}
+	b["tools"] = tools
 	// 只在收到用户文本提问时强制调用；Anthropic 的 tool_result 虽然 role 也是 user，但 content 是切片，str(...) 会返回空串。
 	if c.RequireTool && len(history) > 0 {
 		last := history[len(history)-1]
 		if last["role"] == "user" && str(last["content"]) != "" {
 			switch c.Protocol {
 			case "chat":
-				b["tool_choice"] = Object{"type": "function", "function": Object{"name": "command"}}
+				b["tool_choice"] = Object{"type": "function", "function": Object{"name": "runtime_version"}}
 			case "responses":
-				b["tool_choice"] = Object{"type": "function", "name": "command"}
+				b["tool_choice"] = Object{"type": "function", "name": "runtime_version"}
 			case "anthropic":
-				b["tool_choice"] = Object{"type": "tool", "name": "command"}
+				b["tool_choice"] = Object{"type": "tool", "name": "runtime_version"}
 			}
 		}
 	}
@@ -245,6 +265,12 @@ func parse(protocol string, d Object) (Reply, error) {
 
 func functionCall(id string, fn Object) (Call, error) {
 	c := Call{ID: id, Name: str(fn["name"])}
-	err := json.Unmarshal([]byte(str(fn["arguments"])), &c.Args)
+	raw := strings.TrimSpace(str(fn["arguments"]))
+	if raw == "" {
+		// 无参工具（如 runtime_version）部分模型会返回空字符串，视为 {}。
+		c.Args = Object{}
+		return c, nil
+	}
+	err := json.Unmarshal([]byte(raw), &c.Args)
 	return c, err
 }
