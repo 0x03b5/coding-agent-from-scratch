@@ -2,7 +2,7 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`stage-3-tools-approval`（第三阶段：文件 / Shell 工具、工作目录沙箱与权限审批）**
+**当前分支：`main`（与 `prod-sdk` 同步，官方模型 SDK + 生产级可观测性与审计日志）**
 
 ## 分支学习路径（由浅入深）
 
@@ -10,21 +10,26 @@
 
 1. **`stage-1-basic-loop`**（**Stage 1 · Mini Agent 起步**）：零 AI 框架、零厂商 SDK，单轮提问、单一非流式协议（Anthropic Messages）、单一受控只读工具，几十行代码看穿最小 Agent Loop 核心闭环。
 2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
-3. **`stage-3-tools-approval`**（当前分支）：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
-4. **`main` / `prod-sdk`**：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
+3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
+4. **`main` / `prod-sdk`**（当前分支）：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
 5. **`stage-4-session-context`**：在官方 SDK 基础上，补齐长会话必备的 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
 
-## 与上一阶段（`stage-2-multi-protocol`）的区别与强化点
+## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
 
-相比第二阶段（仅开放受控只读工具 `command`），本分支的核心演进在于让 Agent 真正具备**读写文件与执行命令的“动手能力”**，同时补齐对应的安全边界：
+在通过前两个分支彻底看懂 HTTP/JSON/SSE 与工具审批底层原理后，本分支展示**接近生产环境的工程落地形态**：
 
-- **6 个统一工具替代单一只读工具**：四语言模块统一提供 `runtime_version`、`list_files`、`read_file`（行号 + `offset`/`limit` + 16KB 截断）、`write_file`、`edit_file`（要求唯一精确匹配，避免误改）、`shell`（`sh -c`、默认 15s / 上限 60s 超时强杀、8KB 输出截断）。
-- **工作目录沙箱边界（`--workspace <dir>`）**：所有文件与 Shell 操作均限制在规范化后的工作目录根路径内，拦截 `..` 路径穿越、越界绝对路径以及符号链接逃逸（含新建文件的祖先目录校验）。
-- **分级权限审批机制**：工具按风险分为 `read_only`（自动放行）、`write` 与 `exec`（默认需人工审批）。交互模式支持 `[y]` 允许本次、`[a]` 本会话同类自动允许（`/reset` 后清空）、`[n]` 拒绝（默认安全拒绝）；非交互模式默认 fail-closed，需显式传入 `--auto-approve` 才自动放行。
-- **拒绝不中断循环**：用户拒绝某次高风险工具调用时，不执行副作用，并将错误结果回填给模型，让模型优雅调整后续回复。
-- **循环上限与离线演示升级**：单轮最多模型调用次数从 8 步提升至 12 步；无参离线演示自动在临时目录中演示「只读自动放行 → `write_file` 审批通过 → `edit_file` 拒绝后优雅收尾」完整链路。
+- **手写协议层迁移至官方 SDK（保留零 AI 框架）**：
+  - Java：`com.openai:openai-java` + `com.anthropic:anthropic-java`（移除 11 个手写 OkHttp/SSE/DTO/重试文件）
+  - Go：`github.com/openai/openai-go/v3` + `github.com/anthropics/anthropic-sdk-go`（移除手写 `stream.go` SSE 解析器）
+  - TypeScript：`openai` + `@anthropic-ai/sdk`（移除手写 `fetch` 与 SSE 生成器解析）
+  - Python：`openai` + `anthropic`（新增 `pyproject.toml` / `requirements.txt`，移除手写 `urllib` 与 SSE 解析）
+  - 依然保持统一的三种协议（OpenAI Chat / OpenAI Responses / Anthropic Messages）与 `--local` 本机 Splash 联调能力。
+- **内置可靠性与可配置容错**：通过 SDK 原生能力统一接管连接池、指数退避重试与超时控制，新增 `--timeout <秒>`（默认 120s）和 `--max-retries <次数>`（默认 3），并将 401/403/429/超时/网络错误分类为清晰的中文提示。
+- **Token 用量与耗时可观测性（`/usage`）**：每次模型调用自动记录输入/输出/总 Token 数与延迟毫秒数（Chat 流式开启 `include_usage`），进程内累加并在交互模式提供 `/usage` 查看（`/reset` 同步清零）。
+- **结构化工具审计日志（`--audit-log <文件>`）**：每次工具调用（包含自动放行的只读工具、审批通过、执行失败以及用户拒绝的调用）均生成结构化审计事件，支持以 JSONL 格式落盘，便于生产排障与合规回溯。
+- **本地回环真实 SDK 集成测试**：四语言均新增基于本地回环 HTTP 服务的 SDK 端到端集成测试，无需云端 API Key 即可验证真实 SDK 的流式输出、工具调用、Token 统计与错误分类。
 
-**零 AI 框架，零大模型厂商 SDK。** 所有模块都直接基于基础 HTTP 客户端、JSON 编解码和 SSE 流式解析手写而成，代码简洁、结构透明，适合单步断点调试和跨语言对照阅读。
+> 注：本分支仅引入官方模型客户端 SDK，依然**不引入** LangChain / Spring AI 等重型 Agent 框架，Agent Loop、工具沙箱与审批流程完全透明可控。
 
 ## 核心能力
 
@@ -42,12 +47,12 @@
 
 四个模块彼此独立、CLI 参数风格统一，方便逐行对照不同语言的表达方式：
 
-| 模块 | 语言与运行环境 | 运行时外部依赖 | 特点 | 详细说明 |
+| 模块 | 语言与运行环境 | 官方 SDK 依赖 | 特点 | 详细说明 |
 | --- | --- | --- | --- | --- |
-| [`java-agent`](./java-agent) | Java 25 + Maven | OkHttp 5.5.1、Jackson | 工程结构较完整，强类型协议 DTO、Java 25 `sealed interface` 与模式匹配 | [README](./java-agent/README.md) |
-| [`go-agent`](./go-agent) | Go 1.22+ | 无（纯标准库） | 结构清晰、单文件职责明确，易于理解流式解析与显式错误处理 | [README](./go-agent/README.md) |
-| [`ts-agent`](./ts-agent) | TypeScript（Node.js 24+） | 无（`devDependencies` 仅用于类型检查） | Node 24 直接运行 `.ts`，基于原生 `fetch` 与 `async` 流 | [README](./ts-agent/README.md) |
-| [`python-agent`](./python-agent) | Python 3.10+ | 无（纯标准库） | 代码最少、直白易读，使用生成器逐帧解析 SSE | [README](./python-agent/README.md) |
+| [`java-agent`](./java-agent) | Java 25 + Maven | `openai-java`、`anthropic-java`、Jackson | 强类型官方 SDK 客户端、Java 25 `sealed interface` / `record`、完整可观测性与审计 | [README](./java-agent/README.md) |
+| [`go-agent`](./go-agent) | Go 1.22+ | `openai-go/v3`、`anthropic-sdk-go` | SDK 内置流式累加器与重试、显式 `error` 分类、结构清晰 | [README](./go-agent/README.md) |
+| [`ts-agent`](./ts-agent) | TypeScript（Node.js 24+） | `openai`、`@anthropic-ai/sdk` | Node 24 直接运行 `.ts`，基于官方 SDK 异步流与严格类型检查 | [README](./ts-agent/README.md) |
+| [`python-agent`](./python-agent) | Python 3.10+ | `openai`、`anthropic` | 显式 `__init__` 直白结构、`pyproject.toml` / `requirements.txt` 依赖管理 | [README](./python-agent/README.md) |
 
 ## 工作原理
 
@@ -56,15 +61,15 @@
    │
    ▼
 ┌────────────────────────────────────────────────┐
-│  Agent Loop（单次提问内部循环，最多 8 步）         │
+│  Agent Loop（单次提问内部循环，最多 12 步）        │
 │                                                │
-│  1. 将统一 Message 历史转换为对应协议请求          │
-│  2. 发送 HTTP 请求（普通 JSON 或 SSE 流式输出）   │
+│  1. 通过官方 SDK 将统一历史转换为对应协议请求      │
+│  2. 发送请求（普通响应或流式输出）并记录用量与耗时 │
 │  3. 解析模型回复为统一 AssistantMessage          │
 │     ├─ 无 tool_calls ──▶ 结束本轮，提交历史      │
-│     └─ 有 tool_calls ──▶ 本地执行工具            │
-│                          将结果按 call_id 回填   │
-│                          继续下一轮模型调用       │
+│     └─ 有 tool_calls ──▶ 风险校验与权限审批      │
+│                          沙箱内执行工具并记审计  │
+│                          按 call_id 回填后继续   │
 └────────────────────────────────────────────────┘
 ```
 
@@ -94,11 +99,11 @@ cd java-agent && mvn -q compile exec:java
 # Go
 cd go-agent && go run .
 
-# TypeScript (Node.js 24+)
-cd ts-agent && node main.ts
+# TypeScript (Node.js 24+，首次运行需 npm ci)
+cd ts-agent && npm ci && node main.ts
 
-# Python
-cd python-agent && python3 main.py
+# Python（首次运行需安装官方 SDK）
+cd python-agent && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python main.py
 ```
 
 ### 2. 接入云端或兼容协议模型服务
@@ -120,26 +125,60 @@ AGENT_PROTOCOL=chat OPENAI_MODEL=gpt-4o-mini OPENAI_API_KEY=sk-... go run . --in
 AGENT_PROTOCOL=anthropic ANTHROPIC_MODEL=claude-sonnet-4-20250514 ANTHROPIC_API_KEY=sk-ant-... go run . "查询当前运行时版本"
 ```
 
-### 3. 本地模型联调（`--local`）
+### 3. 本地模型联调（`--local`、Splash 与自定义本地服务）
 
-所有模块都内置 `--local <chat|responses|anthropic>` 预设，默认连接 `http://127.0.0.1:18354/v1`、模型 `local/qwen4`（例如本机通过 Splash 或其他同时提供三种端点的本地推理服务部署）：
+#### 什么是 Splash？
+
+本仓库 `--local` 模式的默认本地预设面向 **Splash**（Apple Silicon / macOS 本机轻量级大模型推理服务）。Splash 默认监听 `http://127.0.0.1:18354/v1`，**单个本地进程即可同时兼容 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages 三种协议**，无需申请云端 API Key 就能一次联调全部三套协议，因此被设为默认本地配置。
+
+如果你没有安装 Splash，也完全可以通过 **CLI 参数** 或 **环境变量** 将 `--local` 指向任意本地兼容服务（如 **Ollama**、**LM Studio**、**vLLM**、**llama.cpp** 等）。
+
+#### 本地配置优先级
+
+> **CLI 参数（`--base-url` / `--model`） > 环境变量（`LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY`） > 默认值**
+
+| 配置项 | CLI 参数 | 环境变量 | 默认值（Splash 预设） |
+| --- | --- | --- | --- |
+| 本地接口基地址 | `--base-url <url>` | `LOCAL_BASE_URL` | `http://127.0.0.1:18354/v1`（Anthropic 自动归一化为基地址并请求 `/v1/messages`） |
+| 本地模型名 | `--model <id>` | `LOCAL_MODEL` | `local/qwen4` |
+| 本地密钥（可选） | — | `LOCAL_API_KEY` | `local`（`--local` 模式下绝不读取云端 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`） |
+
+#### 常见本地推理服务切换示例
 
 ```sh
-# 进入流式多轮对话（任选一种协议：chat / responses / anthropic）
+# 1. 默认 Splash（无需额外参数，任选 chat / responses / anthropic）
 cd java-agent   && mvn -q compile exec:java -Dexec.args="--local chat"
 cd go-agent     && go run . --local chat
 cd ts-agent     && node main.ts --local chat
-cd python-agent && python3 main.py --local chat
+cd python-agent && .venv/bin/python main.py --local chat
+
+# 2. 使用 Ollama（通过 CLI 参数覆盖）
+cd go-agent && go run . --local chat --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b
+
+# 3. 使用 LM Studio / vLLM（通过环境变量覆盖，四个语言模块通用）
+export LOCAL_BASE_URL="http://127.0.0.1:1234/v1"
+export LOCAL_MODEL="qwen2.5-coder-7b-instruct"
+cd ts-agent && node main.ts --local chat
 ```
+
+> 注：Ollama / LM Studio / vLLM 等服务通常优先支持 OpenAI Chat Completions（`--local chat`）；仅在你的本地网关实现了对应端点时再使用 `responses` 或 `anthropic`。运行本地集成测试（`SPLASH_TEST=1` / `-Dsplash=true`）同样会读取 `LOCAL_BASE_URL` 与 `LOCAL_MODEL`。
 
 常用参数与交互命令：
 
+- `--base-url <url>`：覆盖模型服务基地址（在 `--local` 与云端模式下均生效）
+- `--model <id>`：覆盖模型 ID（在 `--local` 与云端模式下均生效）
 - `--workspace <dir>`：指定工具允许访问的工作目录根路径（默认为当前目录 `.`）
 - `--auto-approve`：自动允许所有写入与命令执行工具（仅建议用于受控脚本/演示环境）
+- `--timeout <秒>`：单次模型请求超时时间（默认 `120` 秒）
+- `--max-retries <次数>`：SDK 可恢复错误最大重试次数（默认 `3` 次）
+- `--audit-log <文件路径>`：将每次工具调用与审批决策以 JSONL 格式追加写入审计日志
 - `--no-stream`：关闭 SSE 流式输出，改用普通 JSON 响应
 - `--interactive`：带初始问题启动并在回答后继续多轮交互
-- `/reset`：清空当前进程内的会话历史与本会话已记住的工具授权
+- `/usage`：查看当前会话累计的请求次数、输入/输出/总 Token 数与累计耗时
+- `/reset`：清空当前进程内的会话历史、Token 统计与本会话已记住的工具授权
 - `/exit`（或 EOF）：退出交互对话
+
+> **运行平台提示**：`java-agent` 需要 **JDK 25**，`ts-agent` 需要 **Node.js 24+**；`shell` 工具默认调用 `sh -c`，面向 macOS / Linux（Windows 建议在 WSL 或 Git Bash 下运行）。
 
 ## 运行测试
 
@@ -155,8 +194,8 @@ cd go-agent && go test -count=1 ./...
 # TypeScript（如需静态类型检查：npm ci && npm run check）
 cd ts-agent && node --test *.test.ts
 
-# Python
-cd python-agent && python3 -m unittest -v
+# Python（首次运行需创建虚拟环境并安装官方 SDK）
+cd python-agent && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m unittest -v
 ```
 
 如果本机已启动 `--local` 对应的兼容服务，可额外运行真实模型集成测试：
@@ -168,19 +207,20 @@ cd java-agent && mvn test -Dsplash=true
 # Go / TypeScript / Python
 cd go-agent     && SPLASH_TEST=1 go test -count=1 ./...
 cd ts-agent     && SPLASH_TEST=1 node --test *.test.ts
-cd python-agent && SPLASH_TEST=1 python3 -m unittest -v
+cd python-agent && SPLASH_TEST=1 .venv/bin/python -m unittest -v
 ```
 
 ## 目录结构
 
 ```text
 coding-agent-from-scratch/
+├── LICENSE                # MIT 开源协议
 ├── README.md              # 仓库总览与多语言对照说明
 ├── AGENTS.md              # 项目定位与编码约定
-├── java-agent/       # Java 25 + OkHttp + Jackson 实现
-├── go-agent/         # Go 1.22+ 纯标准库实现
-├── ts-agent/         # TypeScript (Node.js 24+) 实现
-└── python-agent/     # Python 3.10+ 纯标准库实现
+├── java-agent/       # Java 25 + openai-java / anthropic-java 实现
+├── go-agent/         # Go 1.22+ + openai-go / anthropic-sdk-go 实现
+├── ts-agent/         # TypeScript (Node.js 24+) + openai / @anthropic-ai/sdk 实现
+└── python-agent/     # Python 3.10+ + openai / anthropic 实现
 ```
 
 ## 学习与演进路线
@@ -195,5 +235,9 @@ coding-agent-from-scratch/
 
 ## 安全说明
 
-- 请仅将请求发送至你信任的模型端点：提示词、多轮对话历史以及工具返回值（包括当前工作目录的非隐藏文件名）都会随 HTTP 请求发送。
+- 请仅将请求发送至你信任的模型端点：提示词、多轮对话历史以及工具返回值（包括文件内容、目录列表与命令输出）都会随请求发送。
 - 请始终通过环境变量配置 API Key，不要将密钥写入代码仓库。
+
+## 开源协议
+
+本项目采用 [MIT License](./LICENSE) 开源。
