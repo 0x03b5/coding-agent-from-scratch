@@ -1,13 +1,17 @@
-"""一次 send 是一轮用户对话；一次推理可以要求执行多个工具，并按风险级别进行审批。"""
+"""一次 send 是一轮用户对话；一次推理可以要求执行多个工具，并记录 Token 用量与工具审计日志。"""
 
 from collections.abc import Callable
+from datetime import datetime, timezone
+import json
 from pathlib import Path
+import time
 from typing import Any
 
 from tools import (
     ApprovalRequest,
     DECISION_ALLOW_ONCE,
     DECISION_ALLOW_SESSION,
+    DECISION_DENY,
     RISK_READ_ONLY,
     build_approval_request,
     execute_tool,
@@ -23,6 +27,152 @@ SYSTEM = (
     "查询运行时版本请调用 runtime_version，按工具返回的完整版本回答。"
     "如果用户拒绝了某次工具调用，请尊重用户决定，说明情况或给出替代方案，不要反复强行重试。"
 )
+
+
+class Usage:
+    """单次模型调用的 Token 用量，显式写出 __init__ 方便对照 Java POJO。"""
+
+    def __init__(
+        self,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int | None = None,
+    ) -> None:
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.total_tokens = (input_tokens + output_tokens) if total_tokens is None else total_tokens
+
+    def __repr__(self) -> str:
+        return (
+            f"Usage(input_tokens={self.input_tokens}, "
+            f"output_tokens={self.output_tokens}, total_tokens={self.total_tokens})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Usage):
+            return NotImplemented
+        return (
+            self.input_tokens == other.input_tokens
+            and self.output_tokens == other.output_tokens
+            and self.total_tokens == other.total_tokens
+        )
+
+
+class SessionUsage:
+    """整个会话累计的模型请求次数、Token 用量与总耗时（毫秒）。"""
+
+    def __init__(
+        self,
+        requests: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int = 0,
+        total_latency_ms: int = 0,
+    ) -> None:
+        self.requests = requests
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.total_tokens = total_tokens
+        self.total_latency_ms = total_latency_ms
+
+    def record(self, usage: Usage, duration_ms: int) -> None:
+        self.requests += 1
+        self.input_tokens += usage.input_tokens
+        self.output_tokens += usage.output_tokens
+        self.total_tokens += usage.total_tokens
+        self.total_latency_ms += duration_ms
+
+    def reset(self) -> None:
+        self.requests = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.total_tokens = 0
+        self.total_latency_ms = 0
+
+    def format_summary(self) -> str:
+        return (
+            f"请求 {self.requests} 次 | "
+            f"输入 {self.input_tokens} tokens | "
+            f"输出 {self.output_tokens} tokens | "
+            f"合计 {self.total_tokens} tokens | "
+            f"总耗时 {self.total_latency_ms} ms"
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"SessionUsage(requests={self.requests}, input_tokens={self.input_tokens}, "
+            f"output_tokens={self.output_tokens}, total_tokens={self.total_tokens}, "
+            f"total_latency_ms={self.total_latency_ms})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SessionUsage):
+            return NotImplemented
+        return (
+            self.requests == other.requests
+            and self.input_tokens == other.input_tokens
+            and self.output_tokens == other.output_tokens
+            and self.total_tokens == other.total_tokens
+            and self.total_latency_ms == other.total_latency_ms
+        )
+
+
+class AuditEvent:
+    """单次工具调用的结构化审计记录（执行与拒绝都会记录）。"""
+
+    def __init__(
+        self,
+        timestamp: str,
+        tool_name: str,
+        risk: str,
+        decision: str,
+        duration_ms: int,
+        error: bool,
+        summary: str,
+    ) -> None:
+        self.timestamp = timestamp
+        self.tool_name = tool_name
+        self.risk = risk
+        self.decision = decision
+        self.duration_ms = duration_ms
+        self.error = error
+        self.summary = summary
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp": self.timestamp,
+            "tool_name": self.tool_name,
+            "risk": self.risk,
+            "decision": self.decision,
+            "duration_ms": self.duration_ms,
+            "error": self.error,
+            "summary": self.summary,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"AuditEvent(timestamp={self.timestamp!r}, tool_name={self.tool_name!r}, "
+            f"risk={self.risk!r}, decision={self.decision!r}, "
+            f"duration_ms={self.duration_ms}, error={self.error}, summary={self.summary!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, AuditEvent):
+            return NotImplemented
+        return self.to_dict() == other.to_dict()
+
+
+class JsonlAuditLogger:
+    """将每条 AuditEvent 以 JSONL（每行一条 JSON）追加写入文件。"""
+
+    def __init__(self, file_path: str | Path) -> None:
+        self.path = Path(file_path)
+
+    def __call__(self, event: AuditEvent) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(event.to_dict(), ensure_ascii=False)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
 
 
 class Call:
@@ -44,21 +194,39 @@ class Call:
 
 
 class Reply:
-    """单次模型调用的结构化结果。"""
+    """单次模型调用的结构化结果，附带 Token 用量与延迟。"""
 
-    def __init__(self, text: str, calls: list[Call], items: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        text: str,
+        calls: list[Call],
+        items: list[dict[str, Any]],
+        usage: Usage | None = None,
+        duration_ms: int = 0,
+    ) -> None:
         self.text = text
         self.calls = calls
         # 保留每种协议原生的助手消息，尤其是工具 ID 和推理签名。
         self.items = items
+        self.usage = usage if usage is not None else Usage()
+        self.duration_ms = duration_ms
 
     def __repr__(self) -> str:
-        return f"Reply(text={self.text!r}, calls={self.calls!r}, items={self.items!r})"
+        return (
+            f"Reply(text={self.text!r}, calls={self.calls!r}, items={self.items!r}, "
+            f"usage={self.usage!r}, duration_ms={self.duration_ms})"
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Reply):
             return NotImplemented
-        return self.text == other.text and self.calls == other.calls and self.items == other.items
+        return (
+            self.text == other.text
+            and self.calls == other.calls
+            and self.items == other.items
+            and self.usage == other.usage
+            and self.duration_ms == other.duration_ms
+        )
 
 
 # 类似 Java 的 Consumer<String>，流式输出时每收到一段文本就回调一次。
@@ -67,6 +235,12 @@ TextCallback = Callable[[str], None]
 CompleteFn = Callable[[list[dict[str, Any]], TextCallback | None], Reply]
 # 类似 Java 的 Function<ApprovalRequest, ApprovalDecision>，返回 allow_once / allow_session / deny。
 Approver = Callable[[ApprovalRequest], str]
+# 类似 Java 的 Consumer<AuditEvent>，每次工具调用（含拒绝）都会回调。
+AuditLogger = Callable[[AuditEvent], None]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class Agent:
@@ -76,36 +250,81 @@ class Agent:
         complete: CompleteFn,
         workspace_root: str | Path = ".",
         approver: Approver | None = None,
+        audit_logger: AuditLogger | None = None,
     ) -> None:
         self.protocol = protocol
         self.complete = complete
         self.workspace_root = resolve_workspace_root(workspace_root)
         # fail-closed：未提供 approver 时，所有非 read_only 工具都会被自动拒绝。
         self.approver = approver
+        self.audit_logger = audit_logger
         self.history: list[dict[str, Any]] = []
         # 记录本会话用户选择“本会话自动允许”的工具名，reset() 时清空。
         self.session_approved_tools: set[str] = set()
+        # 统计本会话的模型请求次数、Token 用量与累计耗时，reset() 时清零。
+        self.usage = SessionUsage()
 
     def reset(self) -> None:
         self.history.clear()
         self.session_approved_tools.clear()
+        self.usage.reset()
+
+    def _emit_audit(
+        self,
+        tool_name: str,
+        risk: str,
+        decision: str,
+        started_at: float,
+        error: bool,
+        summary: str,
+    ) -> None:
+        if self.audit_logger is None:
+            return
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        event = AuditEvent(
+            timestamp=_utc_now_iso(),
+            tool_name=tool_name,
+            risk=risk,
+            decision=decision,
+            duration_ms=duration_ms,
+            error=error,
+            summary=summary,
+        )
+        self.audit_logger(event)
 
     def _run_call(self, call: Call) -> tuple[str, bool]:
+        started_at = time.monotonic()
         spec = get_tool_spec(call.name)
         if spec is None:
-            return f"未知工具：{call.name}", True
+            message = f"未知工具：{call.name}"
+            self._emit_audit(call.name, "unknown", "rejected", started_at, True, message)
+            return message, True
         if not isinstance(call.args, dict):
-            return "工具参数必须是 JSON 对象", True
-        if spec.risk != RISK_READ_ONLY and call.name not in self.session_approved_tools:
-            if self.approver is None:
-                return f"用户拒绝了本次工具调用（{call.name}）", True
-            request = build_approval_request(spec, call.args)
+            message = "工具参数必须是 JSON 对象"
+            self._emit_audit(call.name, spec.risk, "rejected", started_at, True, message)
+            return message, True
+
+        request = build_approval_request(spec, call.args)
+        if spec.risk == RISK_READ_ONLY:
+            decision = "auto_read_only"
+        elif call.name in self.session_approved_tools:
+            decision = DECISION_ALLOW_SESSION
+        elif self.approver is None:
+            message = f"用户拒绝了本次工具调用（{call.name}）"
+            self._emit_audit(call.name, spec.risk, DECISION_DENY, started_at, True, request.summary)
+            return message, True
+        else:
             decision = self.approver(request)
             if decision == DECISION_ALLOW_SESSION:
                 self.session_approved_tools.add(call.name)
             elif decision != DECISION_ALLOW_ONCE:
-                return f"用户拒绝了本次工具调用（{call.name}）", True
-        return execute_tool(call.name, call.args, self.workspace_root)
+                message = f"用户拒绝了本次工具调用（{call.name}）"
+                self._emit_audit(call.name, spec.risk, DECISION_DENY, started_at, True, request.summary)
+                return message, True
+
+        text, error = execute_tool(call.name, call.args, self.workspace_root)
+        self._emit_audit(call.name, spec.risk, decision, started_at, error, request.summary)
+        return text, error
 
     def _tool_results(self, calls: list[Call]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -129,6 +348,7 @@ class Agent:
         for step in range(MAX_STEPS):
             # complete 对应 Java 的 LlmClient.chat，on_text 对应 Consumer<String>。
             reply = self.complete(pending, on_text)
+            self.usage.record(reply.usage, reply.duration_ms)
             pending.extend(reply.items)
             if not reply.calls:
                 if not reply.text.strip():

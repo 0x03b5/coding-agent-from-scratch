@@ -1,202 +1,112 @@
-"""三种协议共用 HTTP 和 SSE 传输，流式响应先还原为完整消息再执行工具。"""
+"""基于 OpenAI 与 Anthropic 官方 Python SDK 的多协议客户端（替代手写 urllib 与 SSE 解析）。"""
 
-from collections.abc import Iterable, Iterator
 import json
 import os
+import time
 from typing import Any
-from urllib.request import BaseHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import urlparse
 
-from agent import Call, Reply, SYSTEM, TextCallback
+import anthropic
+import openai
+
+from agent import Call, Reply, SYSTEM, TextCallback, Usage
 from tools import TOOL_SPECS
 
-PATHS = {"chat": "chat/completions", "responses": "responses", "anthropic": "messages"}
+PROTOCOLS = ("chat", "responses", "anthropic")
+DEFAULT_TIMEOUT = 120.0
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:18354/v1"
+DEFAULT_LOCAL_MODEL = "local/qwen4"
+DEFAULT_LOCAL_API_KEY = "local"
 
 
-class NoRedirect(HTTPRedirectHandler):
-    """禁止 HTTP 自动重定向，避免认证头被转发到不可信地址。"""
+class ApiClientError(RuntimeError):
+    """封装官方 SDK 异常，向用户输出可读的中文错误分类。"""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def events(response: Iterable[bytes]) -> Iterator[dict[str, Any]]:
-    # yield 每次只交出一个完整事件，调用方无需等待整个 HTTP 响应。
-    lines: list[str] = []
-    for raw in response:
-        line = raw.decode("utf-8").rstrip("\r\n")
-        if line.startswith("data:"):
-            lines.append(line[5:].lstrip())
-        elif not line and lines:
-            data = "\n".join(lines)
-            lines.clear()
-            if data == "[DONE]":
-                return
-            event = json.loads(data)
-            if not isinstance(event, dict) or event.get("error") or event.get("type") == "error":
-                raise ValueError("模型流返回错误")
-            yield event
-    raise ValueError("流在完成事件前断开")
+    def __init__(self, category: str, message: str) -> None:
+        super().__init__(message)
+        self.category = category
 
 
-def chat_stream(stream: Iterable[dict[str, Any]], emit: TextCallback) -> dict[str, Any]:
-    pending: dict[int, dict[str, Any]] = {}
-    text: list[str] = []
-    reasoning: list[str] = []
-    reason: str | None = None
-    for event in stream:
-        if not event.get("choices"):  # usage 事件
-            continue
-        choice = event["choices"][0]
-        reason = choice.get("finish_reason") or reason
-        delta = choice.get("delta") or {}
-        part = delta.get("content")
-        if part:
-            emit(part)
-            text.append(part)
-        if delta.get("reasoning_content"):
-            reasoning.append(delta["reasoning_content"])
-        # 参数片段可能交错，按工具索引分别拼接。
-        for fragment in delta.get("tool_calls") or []:
-            index = fragment.get("index", 0)
-            call = pending.setdefault(
-                index,
-                {"type": "function", "function": {"name": "", "arguments": ""}},
-            )
-            if fragment.get("id"):
-                call["id"] = fragment["id"]
-            func = fragment.get("function") or {}
-            for field in ("name", "arguments"):
-                call["function"][field] += func.get(field) or ""
-    msg: dict[str, Any] = {"role": "assistant", "content": "".join(text)}
-    if pending:
-        msg["tool_calls"] = [pending[i] for i in sorted(pending)]
-    if reasoning:
-        msg["reasoning_content"] = "".join(reasoning)
-    return {"choices": [{"finish_reason": reason, "message": msg}]}
+def _first_non_empty(*values: str | None) -> str:
+    for value in values:
+        if value is not None:
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return ""
 
 
-def responses_stream(stream: Iterable[dict[str, Any]], emit: TextCallback) -> dict[str, Any]:
-    emitted = False
-    for event in stream:
-        match event["type"]:
-            case "response.output_text.delta" | "response.refusal.delta":
-                emit(event["delta"])
-                emitted = True
-            case "response.completed":
-                # 最终 output 已含完整 function_call，不能再拼一次参数增量。
-                response = event["response"]
-                if not emitted:
-                    for item in response["output"]:
-                        if item["type"] == "message":
-                            for part in item["content"]:
-                                emit(part.get("text") or part.get("refusal", ""))
-                return response
-            case "response.failed" | "response.cancelled" | "response.incomplete":
-                raise ValueError(event["type"])
-    raise ValueError("缺少 response.completed")
+def normalize_base_url(protocol: str, raw_url: str) -> str:
+    """按协议规范化 Base URL：Anthropic 剥离尾部 /v1/messages 或 /v1，OpenAI 剥离具体端点后缀。"""
+    url = raw_url.strip().rstrip("/")
+    if protocol == "anthropic":
+        if url.endswith("/v1/messages"):
+            url = url[: -len("/v1/messages")]
+        elif url.endswith("/v1"):
+            url = url[: -len("/v1")]
+        return url.rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+            break
+    return url.rstrip("/")
 
 
-def anthropic_stream(stream: Iterable[dict[str, Any]], emit: TextCallback) -> dict[str, Any]:
-    blocks: list[dict[str, Any]] = []
-    block: dict[str, Any] | None = None
-    reason: str | None = None
-    fields = {
-        "text_delta": "text",
-        "input_json_delta": "partial_json",
-        "thinking_delta": "thinking",
-        "signature_delta": "signature",
-    }
-    for event in stream:
-        kind = event["type"]
-        if kind.startswith("content_block_") and event["index"] != len(blocks):
-            raise ValueError("内容块顺序错误")
-        if kind == "content_block_start":
-            if block is not None:
-                raise ValueError("上一内容块未结束")
-            block = event["content_block"]
-            if block.get("text"):
-                emit(block["text"])
-        elif kind == "content_block_delta":
-            if block is None:
-                raise ValueError("内容块尚未开始")
-            delta = event["delta"]
-            key = fields.get(delta["type"])
-            if key:
-                block[key] = block.get(key, "") + delta[key]
-                if key == "text":
-                    emit(delta[key])
-        elif kind == "content_block_stop":
-            if block is None:
-                raise ValueError("内容块尚未开始")
-            raw = block.pop("partial_json", "")
-            if raw:
-                block["input"] = json.loads(raw)
-            blocks.append(block)
-            block = None
-        elif kind == "message_delta":
-            reason = event["delta"]["stop_reason"]
-        elif kind == "message_stop" and block is None:
-            return {"content": blocks, "stop_reason": reason}
-    raise ValueError("缺少 message_stop")
+def _is_loopback_url(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
-def parse(protocol: str, data: dict[str, Any]) -> Reply:
-    if protocol == "chat":
-        choice = data["choices"][0]
-        msg = choice["message"]
-        calls: list[Call] = []
-        for item in msg.get("tool_calls") or []:
-            function = item["function"]
-            calls.append(Call(item["id"], function["name"], json.loads(function["arguments"] or "{}")))
-        if choice.get("finish_reason") != ("tool_calls" if calls else "stop"):
-            raise ValueError("Chat 回复不完整")
-        reply = Reply(msg.get("content") or "", calls, [msg])
-    elif protocol == "responses":
-        if data.get("status") != "completed":
-            raise ValueError("Responses 回复不完整")
-        items = data["output"]
-        calls = []
-        text = ""
-        for item in items:
-            if item["type"] == "function_call":
-                calls.append(Call(item["call_id"], item["name"], json.loads(item["arguments"] or "{}")))
-            elif item["type"] == "message":
-                for part in item["content"]:
-                    text += part.get("text") or part.get("refusal", "")
-        reply = Reply(text, calls, items)
-    else:
-        blocks = data["content"]
-        calls = [Call(b["id"], b["name"], b["input"]) for b in blocks if b["type"] == "tool_use"]
-        if data.get("stop_reason") != ("tool_use" if calls else "end_turn"):
-            raise ValueError("Anthropic 回复不完整")
-        text = "".join(b["text"] for b in blocks if b["type"] == "text")
-        reply = Reply(text, calls, [{"role": "assistant", "content": blocks}])
+def _translate_sdk_error(exc: Exception) -> ApiClientError:
+    if isinstance(exc, (openai.AuthenticationError, anthropic.AuthenticationError)):
+        return ApiClientError("auth", "认证失败（401），请检查 API Key 是否有效")
+    if isinstance(exc, (openai.PermissionDeniedError, anthropic.PermissionDeniedError)):
+        return ApiClientError("permission", "权限不足（403），请检查账号或模型访问权限")
+    if isinstance(exc, (openai.RateLimitError, anthropic.RateLimitError)):
+        return ApiClientError("rate_limit", "请求频率超限（429），SDK 已自动重试仍失败，请稍后重试")
+    if isinstance(exc, (openai.APITimeoutError, anthropic.APITimeoutError)):
+        return ApiClientError("timeout", "模型请求超时，可尝试调大 --timeout 参数")
+    if isinstance(exc, (openai.APIConnectionError, anthropic.APIConnectionError)):
+        return ApiClientError("connection", f"无法连接模型服务：{exc}")
+    if isinstance(exc, (openai.APIStatusError, anthropic.APIStatusError)):
+        return ApiClientError("status", f"模型服务返回错误（HTTP {exc.status_code}）：{exc.message}")
+    return ApiClientError("api", f"模型 SDK 调用失败：{exc}")
+
+
+def _validate_calls(calls: list[Call]) -> None:
     if any(not c.id or not c.name or not isinstance(c.args, dict) for c in calls):
         raise ValueError("工具调用不完整")
-    return reply
 
 
 class Client:
-    """封装三种大模型协议的 HTTP 请求与流式解析。"""
+    """使用官方 OpenAI / Anthropic SDK 封装三种协议、重试、超时与 Token 用量采集。"""
 
     def __init__(
         self,
         protocol: str,
-        url: str,
+        base_url: str,
         model: str,
         key: str = "",
         require_tool: bool = False,
-    ):
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+    ) -> None:
         self.protocol = protocol
-        self.url = url
+        self.base_url = base_url
         self.model = model
         self.key = key
         self.require_tool = require_tool
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self._openai_client: openai.OpenAI | None = None
+        self._anthropic_client: anthropic.Anthropic | None = None
 
     def __repr__(self) -> str:
         return (
-            f"Client(protocol={self.protocol!r}, url={self.url!r}, "
-            f"model={self.model!r}, key={self.key!r}, require_tool={self.require_tool!r})"
+            f"Client(protocol={self.protocol!r}, base_url={self.base_url!r}, "
+            f"model={self.model!r}, key={self.key!r}, require_tool={self.require_tool!r}, "
+            f"timeout={self.timeout!r}, max_retries={self.max_retries!r})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -204,56 +114,143 @@ class Client:
             return NotImplemented
         return (
             self.protocol == other.protocol
-            and self.url == other.url
+            and self.base_url == other.base_url
             and self.model == other.model
             and self.key == other.key
             and self.require_tool == other.require_tool
+            and self.timeout == other.timeout
+            and self.max_retries == other.max_retries
         )
 
     @classmethod
-    def configure(cls, protocol: str, local: bool) -> "Client":
+    def configure(
+        cls,
+        protocol: str,
+        local: bool,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> "Client":
         if local:
-            return cls(protocol, "http://127.0.0.1:18354/v1/" + PATHS[protocol], "local/qwen4")
+            # --local 模式严格隔离云端密钥：只读取 LOCAL_* 环境变量，不读取 OPENAI_API_KEY / ANTHROPIC_API_KEY。
+            raw_url = _first_non_empty(base_url, os.getenv("LOCAL_BASE_URL"), DEFAULT_LOCAL_BASE_URL)
+            resolved_model = _first_non_empty(model, os.getenv("LOCAL_MODEL"), DEFAULT_LOCAL_MODEL)
+            resolved_key = _first_non_empty(os.getenv("LOCAL_API_KEY"), DEFAULT_LOCAL_API_KEY)
+            return cls(
+                protocol=protocol,
+                base_url=normalize_base_url(protocol, raw_url),
+                model=resolved_model,
+                key=resolved_key,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
         if protocol == "anthropic":
-            url = os.getenv("ANTHROPIC_MESSAGES_URL", "https://api.anthropic.com/v1/messages")
+            raw_url = _first_non_empty(
+                base_url,
+                os.getenv("ANTHROPIC_BASE_URL"),
+                os.getenv("ANTHROPIC_MESSAGES_URL"),
+                "https://api.anthropic.com",
+            )
             prefix = "ANTHROPIC"
         else:
-            base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-            url = base_url + "/" + PATHS[protocol]
+            raw_url = _first_non_empty(
+                base_url,
+                os.getenv("OPENAI_BASE_URL"),
+                "https://api.openai.com/v1",
+            )
             prefix = "OPENAI"
-        model = os.getenv(prefix + "_MODEL")
-        key = os.getenv(prefix + "_API_KEY")
-        if not model or not key:
-            raise ValueError(f"请设置 {prefix}_MODEL 和 {prefix}_API_KEY")
-        return cls(protocol, url, model, key)
+        resolved_model = _first_non_empty(model, os.getenv(prefix + "_MODEL"))
+        resolved_key = _first_non_empty(os.getenv(prefix + "_API_KEY"))
+        if not resolved_model or not resolved_key:
+            raise ValueError(f"请设置 {prefix}_MODEL（或 --model）和 {prefix}_API_KEY")
+        return cls(
+            protocol=protocol,
+            base_url=normalize_base_url(protocol, raw_url),
+            model=resolved_model,
+            key=resolved_key,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
 
-    def request_body(self, history: list[dict[str, Any]], stream: bool) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": self.model, "stream": stream}
+    def _get_openai(self) -> openai.OpenAI:
+        if self._openai_client is None:
+            http_client = None
+            if _is_loopback_url(self.base_url):
+                # 本机回环地址绕过系统代理并禁止重定向，等价于 Stage 2 的 ProxyHandler({})。
+                http_client = openai.DefaultHttpxClient(trust_env=False, follow_redirects=False)
+            self._openai_client = openai.OpenAI(
+                api_key=self.key or DEFAULT_LOCAL_API_KEY,
+                base_url=self.base_url,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                http_client=http_client,
+            )
+        return self._openai_client
+
+    def _get_anthropic(self) -> anthropic.Anthropic:
+        if self._anthropic_client is None:
+            http_client = None
+            if _is_loopback_url(self.base_url):
+                http_client = anthropic.DefaultHttpxClient(trust_env=False, follow_redirects=False)
+            self._anthropic_client = anthropic.Anthropic(
+                api_key=self.key or DEFAULT_LOCAL_API_KEY,
+                base_url=self.base_url,
+                timeout=self.timeout,
+                max_retries=self.max_retries,
+                http_client=http_client,
+            )
+        return self._anthropic_client
+
+    def _should_require_tool(self, history: list[dict[str, Any]]) -> bool:
+        # 工具结果在 Anthropic 中也使用 user 角色，只有字符串才是用户的新提问。
+        if not self.require_tool or not history:
+            return False
+        last = history[-1]
+        return last.get("role") == "user" and isinstance(last.get("content"), str)
+
+    def build_params(self, history: list[dict[str, Any]]) -> dict[str, Any]:
+        """构造传给官方 SDK 的请求参数字典（便于单测检查与调试）。"""
         if self.protocol == "anthropic":
-            body["system"] = SYSTEM
-            body["messages"] = history
-            body["max_tokens"] = 2048
-            body["tools"] = [
-                {"name": spec.name, "description": spec.description, "input_schema": spec.schema}
-                for spec in TOOL_SPECS
-            ]
-        elif self.protocol == "responses":
-            body["instructions"] = SYSTEM
-            body["input"] = history
-            body["store"] = False
-            body["include"] = ["reasoning.encrypted_content"]
-            body["tools"] = [
-                {
-                    "type": "function",
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.schema,
-                }
-                for spec in TOOL_SPECS
-            ]
-        else:
-            body["messages"] = [{"role": "system", "content": SYSTEM}, *history]
-            body["tools"] = [
+            params: dict[str, Any] = {
+                "model": self.model,
+                "system": SYSTEM,
+                "messages": history,
+                "max_tokens": 2048,
+                "tools": [
+                    {"name": spec.name, "description": spec.description, "input_schema": spec.schema}
+                    for spec in TOOL_SPECS
+                ],
+            }
+            if self._should_require_tool(history):
+                params["tool_choice"] = {"type": "tool", "name": "runtime_version"}
+            return params
+
+        if self.protocol == "responses":
+            params = {
+                "model": self.model,
+                "instructions": SYSTEM,
+                "input": history,
+                "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.schema,
+                    }
+                    for spec in TOOL_SPECS
+                ],
+            }
+            if self._should_require_tool(history):
+                params["tool_choice"] = {"type": "function", "name": "runtime_version"}
+            return params
+
+        params = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": SYSTEM}, *history],
+            "tools": [
                 {
                     "type": "function",
                     "function": {
@@ -263,43 +260,235 @@ class Client:
                     },
                 }
                 for spec in TOOL_SPECS
-            ]
-        # 工具结果在 Anthropic 中也使用 user 角色，只有字符串才是用户的新提问。
-        last = history[-1]
-        if self.require_tool and last.get("role") == "user" and isinstance(last.get("content"), str):
-            tool_choices: dict[str, dict[str, Any]] = {
-                "chat": {"type": "function", "function": {"name": "runtime_version"}},
-                "responses": {"type": "function", "name": "runtime_version"},
-                "anthropic": {"type": "tool", "name": "runtime_version"},
-            }
-            body["tool_choice"] = tool_choices[self.protocol]
-        return body
+            ],
+        }
+        if self._should_require_tool(history):
+            params["tool_choice"] = {"type": "function", "function": {"name": "runtime_version"}}
+        return params
+
+    def _complete_chat(
+        self,
+        history: list[dict[str, Any]],
+        on_text: TextCallback | None,
+        started_at: float,
+    ) -> Reply:
+        sdk = self._get_openai()
+        params = self.build_params(history)
+        if on_text is None:
+            completion: Any = sdk.chat.completions.create(**params)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            choice = completion.choices[0]
+            message = choice.message
+            text = message.content or ""
+            calls: list[Call] = []
+            raw_tool_calls: list[dict[str, Any]] = []
+            for tc in message.tool_calls or []:
+                args = json.loads(tc.function.arguments or "{}")
+                calls.append(Call(tc.id, tc.function.name, args))
+                raw_tool_calls.append(
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
+                    }
+                )
+            if choice.finish_reason != ("tool_calls" if calls else "stop"):
+                raise ValueError("Chat 回复不完整")
+            _validate_calls(calls)
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": text}
+            if raw_tool_calls:
+                assistant_msg["tool_calls"] = raw_tool_calls
+            reasoning = getattr(message, "reasoning_content", None)
+            if reasoning:
+                assistant_msg["reasoning_content"] = reasoning
+            usage = Usage()
+            if completion.usage is not None:
+                usage = Usage(
+                    input_tokens=completion.usage.prompt_tokens or 0,
+                    output_tokens=completion.usage.completion_tokens or 0,
+                    total_tokens=completion.usage.total_tokens,
+                )
+            return Reply(text, calls, [assistant_msg], usage=usage, duration_ms=duration_ms)
+
+        # 流式模式：打开 include_usage 让服务端在末尾附带 Token 统计。
+        pending_tools: dict[int, dict[str, Any]] = {}
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        finish_reason: str | None = None
+        usage = Usage()
+        stream: Any = sdk.chat.completions.create(
+            **params,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        with stream:
+            for chunk in stream:
+                if getattr(chunk, "usage", None) is not None:
+                    usage = Usage(
+                        input_tokens=chunk.usage.prompt_tokens or 0,
+                        output_tokens=chunk.usage.completion_tokens or 0,
+                        total_tokens=chunk.usage.total_tokens,
+                    )
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
+                if delta is None:
+                    continue
+                if delta.content:
+                    on_text(delta.content)
+                    text_parts.append(delta.content)
+                reasoning_chunk = getattr(delta, "reasoning_content", None)
+                if reasoning_chunk:
+                    reasoning_parts.append(reasoning_chunk)
+                for fragment in delta.tool_calls or []:
+                    index = fragment.index if fragment.index is not None else 0
+                    entry = pending_tools.setdefault(
+                        index,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if fragment.id:
+                        entry["id"] = fragment.id
+                    if fragment.function is not None:
+                        if fragment.function.name:
+                            entry["function"]["name"] += fragment.function.name
+                        if fragment.function.arguments:
+                            entry["function"]["arguments"] += fragment.function.arguments
+
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        ordered_tools = [pending_tools[i] for i in sorted(pending_tools)]
+        calls = [
+            Call(item["id"], item["function"]["name"], json.loads(item["function"]["arguments"] or "{}"))
+            for item in ordered_tools
+        ]
+        if finish_reason != ("tool_calls" if calls else "stop"):
+            raise ValueError("Chat 回复不完整")
+        _validate_calls(calls)
+        text = "".join(text_parts)
+        assistant_msg = {"role": "assistant", "content": text}
+        if ordered_tools:
+            assistant_msg["tool_calls"] = ordered_tools
+        if reasoning_parts:
+            assistant_msg["reasoning_content"] = "".join(reasoning_parts)
+        return Reply(text, calls, [assistant_msg], usage=usage, duration_ms=duration_ms)
+
+    def _parse_responses_object(self, response: Any, duration_ms: int) -> Reply:
+        if getattr(response, "status", None) != "completed":
+            raise ValueError("Responses 回复不完整")
+        calls: list[Call] = []
+        text_parts: list[str] = []
+        items: list[dict[str, Any]] = []
+        for item in response.output or []:
+            dumped = item.model_dump(exclude_none=True) if hasattr(item, "model_dump") else dict(item)
+            items.append(dumped)
+            item_type = dumped.get("type")
+            if item_type == "function_call":
+                args = json.loads(dumped.get("arguments") or "{}")
+                calls.append(Call(dumped.get("call_id", ""), dumped.get("name", ""), args))
+            elif item_type == "message":
+                for part in dumped.get("content") or []:
+                    text_parts.append(part.get("text") or part.get("refusal") or "")
+        _validate_calls(calls)
+        usage = Usage()
+        raw_usage = getattr(response, "usage", None)
+        if raw_usage is not None:
+            usage = Usage(
+                input_tokens=getattr(raw_usage, "input_tokens", 0) or 0,
+                output_tokens=getattr(raw_usage, "output_tokens", 0) or 0,
+                total_tokens=getattr(raw_usage, "total_tokens", None),
+            )
+        return Reply("".join(text_parts), calls, items, usage=usage, duration_ms=duration_ms)
+
+    def _complete_responses(
+        self,
+        history: list[dict[str, Any]],
+        on_text: TextCallback | None,
+        started_at: float,
+    ) -> Reply:
+        sdk = self._get_openai()
+        params = self.build_params(history)
+        if on_text is None:
+            response = sdk.responses.create(**params)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            return self._parse_responses_object(response, duration_ms)
+
+        emitted = False
+        completed_response: Any = None
+        stream: Any = sdk.responses.create(**params, stream=True)
+        with stream:
+            for event in stream:
+                event_type = getattr(event, "type", "")
+                if event_type in ("response.output_text.delta", "response.refusal.delta"):
+                    delta_text = getattr(event, "delta", "")
+                    if delta_text:
+                        on_text(delta_text)
+                        emitted = True
+                elif event_type == "response.completed":
+                    completed_response = event.response
+                elif event_type in ("response.failed", "response.cancelled", "response.incomplete"):
+                    raise ValueError(event_type)
+        if completed_response is None:
+            raise ValueError("缺少 response.completed")
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        reply = self._parse_responses_object(completed_response, duration_ms)
+        if not emitted and reply.text:
+            on_text(reply.text)
+        return reply
+
+    def _parse_anthropic_message(self, message: Any, duration_ms: int) -> Reply:
+        dumped_blocks: list[dict[str, Any]] = []
+        calls: list[Call] = []
+        text_parts: list[str] = []
+        for block in message.content or []:
+            dumped = block.model_dump(exclude_none=True) if hasattr(block, "model_dump") else dict(block)
+            dumped_blocks.append(dumped)
+            if dumped.get("type") == "tool_use":
+                calls.append(Call(dumped.get("id", ""), dumped.get("name", ""), dumped.get("input")))
+            elif dumped.get("type") == "text":
+                text_parts.append(dumped.get("text", ""))
+        if message.stop_reason != ("tool_use" if calls else "end_turn"):
+            raise ValueError("Anthropic 回复不完整")
+        _validate_calls(calls)
+        usage = Usage()
+        raw_usage = getattr(message, "usage", None)
+        if raw_usage is not None:
+            usage = Usage(
+                input_tokens=getattr(raw_usage, "input_tokens", 0) or 0,
+                output_tokens=getattr(raw_usage, "output_tokens", 0) or 0,
+            )
+        assistant_item = {"role": "assistant", "content": dumped_blocks}
+        return Reply("".join(text_parts), calls, [assistant_item], usage=usage, duration_ms=duration_ms)
+
+    def _complete_anthropic(
+        self,
+        history: list[dict[str, Any]],
+        on_text: TextCallback | None,
+        started_at: float,
+    ) -> Reply:
+        sdk = self._get_anthropic()
+        params = self.build_params(history)
+        if on_text is None:
+            message = sdk.messages.create(**params)
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+            return self._parse_anthropic_message(message, duration_ms)
+
+        # 使用官方 SDK 的流式上下文管理器，自动处理 SSE 事件拼装与最终消息归集。
+        with sdk.messages.stream(**params) as stream:
+            for text_chunk in stream.text_stream:
+                on_text(text_chunk)
+            message = stream.get_final_message()
+        duration_ms = int((time.monotonic() - started_at) * 1000)
+        return self._parse_anthropic_message(message, duration_ms)
 
     def complete(self, history: list[dict[str, Any]], on_text: TextCallback | None) -> Reply:
-        streaming = on_text is not None
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream" if streaming else "application/json",
-        }
-        if self.protocol == "anthropic":
-            headers["anthropic-version"] = "2023-06-01"
-            if self.key:
-                headers["x-api-key"] = self.key
-        elif self.key:
-            headers["Authorization"] = "Bearer " + self.key
-        payload = json.dumps(self.request_body(history, streaming)).encode("utf-8")
-        request = Request(self.url, payload, headers)
-        handlers: list[BaseHandler] = [NoRedirect()]
-        if request.host and request.host.startswith("127.0.0.1:"):
-            handlers.append(ProxyHandler({}))
-        with build_opener(*handlers).open(request, timeout=120) as response:
-            if on_text is not None:
-                readers = {
-                    "chat": chat_stream,
-                    "responses": responses_stream,
-                    "anthropic": anthropic_stream,
-                }
-                data = readers[self.protocol](events(response), on_text)
-            else:
-                data = json.load(response)
-            return parse(self.protocol, data)
+        started_at = time.monotonic()
+        try:
+            if self.protocol == "anthropic":
+                return self._complete_anthropic(history, on_text, started_at)
+            if self.protocol == "responses":
+                return self._complete_responses(history, on_text, started_at)
+            return self._complete_chat(history, on_text, started_at)
+        except (openai.APIError, anthropic.APIError) as exc:
+            raise _translate_sdk_error(exc) from exc
