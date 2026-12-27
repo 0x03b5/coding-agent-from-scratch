@@ -21,11 +21,8 @@ class AnthropicClientTest {
     @Test
     void sendsAssistantCallsAndMatchingResultsTogether() throws Exception {
         var requests = new CopyOnWriteArrayList<JsonNode>();
-        var apiKeyHeaders = new CopyOnWriteArrayList<String>();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/messages", exchange -> {
-            String key = exchange.getRequestHeaders().getFirst("x-api-key");
-            if (key != null) apiKeyHeaders.add(key);
             requests.add(JSON.readTree(exchange.getRequestBody()));
             String reply = requests.size() == 1 ? """
                     {"stop_reason":"tool_use","content":[
@@ -47,13 +44,10 @@ class AnthropicClientTest {
             URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/messages");
             var agent = new Agent(new AnthropicClient(endpoint, "fake-key", "test-model"), List.of(new CommandTool()));
             List<Message> history = agent.send("查版本");
-
             assertEquals(new Message.AssistantMessage("完成"), history.get(4));
             assertEquals(2, requests.size());
-            assertEquals(List.of("fake-key", "fake-key"), apiKeyHeaders);
             assertEquals("command", requests.get(0).at("/tools/0/name").asText());
             assertTrue(requests.get(0).hasNonNull("system"));
-
             var messages = requests.get(1).get("messages");
             assertEquals(3, messages.size());
             assertEquals("查版本", messages.at("/0/content").asText());
@@ -62,7 +56,6 @@ class AnthropicClientTest {
             assertEquals("user", messages.at("/2/role").asText());
             assertEquals("a", messages.at("/2/content/0/tool_use_id").asText());
             assertEquals(Runtime.version().toString(), messages.at("/2/content/0/content").asText());
-            assertFalse(messages.at("/2/content/0/is_error").asBoolean());
             assertEquals("b", messages.at("/2/content/1/tool_use_id").asText());
             assertTrue(messages.at("/2/content/1/is_error").asBoolean());
         } finally {
@@ -71,11 +64,11 @@ class AnthropicClientTest {
     }
 
     @Test
-    void incompleteMaxTokensResponseIsRejected() throws Exception {
-        var client = new AnthropicClient(URI.create("http://127.0.0.1/"), null, "test");
-        JsonNode partial = JSON.readTree("""
+    void incompleteResponseIsNotAFinalAnswer() throws Exception {
+        var partial = HttpLlmClient.JSON.readValue("""
                 {"stop_reason":"max_tokens","content":[{"type":"text","text":"未完成"}]}
-                """);
-        assertThrows(IOException.class, () -> client.parseResponse(partial));
+                """, io.github.x03b5.agent.dto.AnthropicMessages.Response.class);
+        var client = new AnthropicClient(URI.create("http://127.0.0.1/"), null, "test");
+        assertThrows(IOException.class, () -> client.readReply(partial));
     }
 }

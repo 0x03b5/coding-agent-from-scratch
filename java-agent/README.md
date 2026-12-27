@@ -1,78 +1,105 @@
 # Java Coding Agent
 
-> **当前分支：`stage-1-basic-loop`（Stage 1 · Mini Agent 起步：最小单轮 Agent Loop 与基础工具调用）**
+> **当前分支：`stage-2-multi-protocol`（第二阶段：手写 HTTP/SSE 多协议与流式输出）**
 >
-> 本分支是学习整个 `coding-agent-from-scratch` 系列的起点：只保留最核心的「模型调用 → 工具执行 → 结果回填 → 最终回答」闭环，不引入多协议、SSE 流式、多轮会话、权限审批或任何外部 HTTP/AI 框架，方便在 10 分钟内读完并单步断点调试每一行代码。
+> **与第一阶段的区别与强化点**：
+> - 从单一 Anthropic 非流式客户端升级为同时支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 三种协议的强类型 DTO 与流式累加器。
+> - 从单次 `send()` 升级为多轮内存会话历史，单轮异常或断流自动回滚未提交的上下文，新增 `/reset`、`/exit` 交互命令。
+> - HTTP 传输层升级为 OkHttp 5.5.1 + `RetryPolicy` 指数退避重试，支持 SSE 逐帧输出与工具调用参数分片组装。
+> - 后续进阶请查看分支 `stage-3-tools-approval`（文件/Shell 工具与权限审批）与 `prod-sdk`（官方 SDK 生产化实现）。
 
-## 四阶段学习演进路径
+Java 25 + OkHttp 5.5.1（Maven 的 okhttp-jvm）+ Jackson。没有 AI 框架。三种客户端都支持普通 JSON、SSE 文本增量、工具调用和多轮对话。
 
-| 分支 | 核心主题 | 关键技术 |
+## 直接使用本机 Splash
+
+在模块目录执行。先用 `splash status` 确认服务状态，未启动时才需要 `splash qwen4`。本机预设使用 `http://127.0.0.1:18354/v1` 和 `local/qwen4`，不会读取云端密钥。
+
+```sh
+# 任选一条，进入交互式流式对话
+mvn -q compile exec:java -Dexec.args="--local chat"
+mvn -q compile exec:java -Dexec.args="--local responses"
+mvn -q compile exec:java -Dexec.args="--local anthropic"
+```
+
+在 IDEA 里运行 `AgentContext.main` 时，Program arguments 填 `--local chat` 等即可。无参数仍运行第一阶段的离线演示，不会发出网络请求。
+
+建议先后输入以下几行。第三句可以在断点观察前两轮消息和工具结果。
+
+```text
+记住项目代号 MANGO-725。只回复已记住。
+项目代号是什么？请调用 command 工具查询 java_version 并回答完整版本。
+刚才查到的版本是多少？不用再调用工具。
+/reset
+/exit
+```
+
+`/reset` 清空当前会话，`/exit` 或 EOF 退出。也可执行单个问题，回答后自动退出。添加 `--no-stream` 使用普通 JSON，添加 `--interactive` 则在单次回答后继续交互。
+
+```sh
+mvn -q compile exec:java -Dexec.args="--local responses --no-stream 请查询当前 Java 版本"
+```
+
+## 切换到其他模型服务
+
+不带 `--local` 时，程序通过环境变量选择服务。密钥在 IDE 或进程环境中配置，不写进项目。仅使用可信端点，问题、历史、工具返回值（可能包括文件名）都会随请求发送。
+
+| AGENT_PROTOCOL | 端点配置 | 模型和凭据 |
 | --- | --- | --- |
-| **`stage-1-basic-loop`（当前）** | 理解最小单轮 Agent Loop 与 Tool Calling 闭环 | JDK 内置 `HttpClient` + Jackson，单协议（Anthropic 非流式），受控只读 `CommandTool` |
-| `stage-2-multi-protocol` | 理解三大协议格式差异、SSE 逐帧流式解析与多轮会话管理 | OkHttp + 手写 `SseReader` + 三协议强类型 DTO + `RetryPolicy` |
-| `stage-3-tools-approval` | 理解 Coding Agent 的文件/Shell 工具、工作目录沙箱与风险分级审批 | 6 个统一工具 + `Workspace` 沙箱 + `ToolApprover`（`[y]/[a]/[n]`） |
-| `prod-sdk` | 面向生产环境的官方 SDK 迁移、Token/延迟统计与审计日志 | 官方 `openai-java` + `anthropic-java` SDK + `/usage` + JSONL 审计 |
+| chat | OPENAI_BASE_URL 后拼接 /chat/completions | OPENAI_MODEL、OPENAI_API_KEY |
+| responses | OPENAI_BASE_URL 后拼接 /responses | OPENAI_MODEL、OPENAI_API_KEY |
+| anthropic（默认） | ANTHROPIC_MESSAGES_URL 为完整地址 | ANTHROPIC_MODEL、ANTHROPIC_API_KEY |
 
-## 本阶段包含内容
-
-- **零 AI 框架、零厂商 SDK、零 OkHttp**：仅依赖 JDK 25 内置 `java.net.http.HttpClient` + `jackson-databind`。
-- **最小核心结构**（仅 8 个源码文件）：
-  - `Message`：`sealed interface` + `record` 定义 `SystemMessage`、`UserMessage`、`AssistantMessage`、`ToolCall`、`ToolResult`、`ToolResults`。
-  - `LlmClient`：单一方法 `chat(messages, tools)` 的函数式接口（非流式）。
-  - `AgentLoop`：核心循环（`MAX_STEPS = 8`），负责模型调用、工具分派与错误回填。
-  - `Agent`：单轮调用入口 `send(input)`，每次调用从全新 `[SYSTEM, UserMessage]` 开始。
-  - `AnthropicClient`：直接组装 Anthropic `/v1/messages` JSON 请求并校验 `stop_reason`。
-  - `tools/AgentTool` 与 `tools/CommandTool`：受控只读工具，仅支持 `list_files` 和 `java_version`，不开放任意 Shell。
-  - `AgentContext`：支持无参数离线演示、`--local <问题>` 本机 Splash 联调及环境变量配置的云端单次问答。
-
-## 离线演示（无需 API Key）
-
-无参数直接运行，使用脚本模拟模型发出 `list_files` 工具调用，由本机真实执行 `CommandTool` 并打印完整消息轨迹：
+OpenAI 基地址默认 `https://api.openai.com/v1`，Anthropic 默认 `https://api.anthropic.com/v1/messages`。使用代理时确认它支持对应协议的流式响应及工具调用。
 
 ```sh
-mvn -q compile exec:java
+# 已在环境中设置模型名和密钥时
+AGENT_PROTOCOL=chat mvn -q compile exec:java -Dexec.args="--interactive"
+AGENT_PROTOCOL=responses mvn -q compile exec:java -Dexec.args="你好"
+AGENT_PROTOCOL=anthropic mvn -q compile exec:java -Dexec.args="--interactive"
 ```
 
-## 单次真实问答
+## Java 接口和建议断点
 
-### 1. 本机 Splash（免密钥）
-
-先用 `splash status` 确认服务已启动（默认 `http://127.0.0.1:18354/v1/messages`，模型 `local/qwen4`）：
-
-```sh
-mvn -q compile exec:java -Dexec.args="--local 请查询当前 Java 版本并列出当前目录文件"
+```java
+var client = new OpenAiChatClient(URI.create("http://127.0.0.1:18354/v1/chat/completions"), null, "local/qwen4");
+var agent = new Agent(client, List.of(new CommandTool()));
+agent.send("我的项目代号是 MANGO-725", IO::print);
+List<Message> history = agent.send("上轮的代号是什么？");
+IO.println(((Message.AssistantMessage) history.getLast()).message());
+agent.reset();
 ```
 
-### 2. 云端或代理 Anthropic 服务
+1. `Agent.send` 接收一个用户问题。带回调则流式显示文字，不传回调则整段返回。两种方式都返回成功后的完整历史。一个 Agent 实例服务一个串行会话，不跨进程保存。长对话会占用更多上下文，暂未压缩。
+2. `AgentLoop.run` 是单个问题内部的模型与工具循环，最多 8 次模型调用。工具出错会回填错误，网络异常或响应不完整则不提交本轮历史。已输出的文字和外部工具的副作用无法撤回。
+3. 在任一 Client 的 `buildRequest` 打断点，进入该协议的 `Request.from(model, messages, tools, stream)`，观察同一份历史如何变成请求对象。`HttpLlmClient.request` 负责 JSON 编解码、OkHttp 请求、连接关闭以及可恢复错误重试（默认由 `RetryPolicy.DEFAULT` 最多重试 5 次，针对网络异常、408/429/5xx 和尚未输出文本前的流中断做指数退避；400/401/403/404 及已输出部分流文本的中断直接失败）。
+4. 普通响应从 `readReply` 进入 `Response.toAssistantMessage()`。流式响应从 `readStream` 进入 `SseReader.read`，再跟进当前请求的累积器。先在 `accept` 观察单帧，再在 `finish` 查看完整消息。只有可见文本增量会交给回调，工具都在整次响应完成后才执行。
+5. `CommandTool` 仅允许 `list_files` 和 `java_version`，不运行任意 Shell。当前范围为纯文本和客户端函数工具，不包括图片、语音或供应商托管工具。
 
-通过环境变量提供凭据（禁止写入代码）：
+## 协议 DTO 阅读入口
 
-```sh
-ANTHROPIC_API_KEY=your-key \
-ANTHROPIC_MODEL=claude-sonnet-4-20250514 \
-mvn -q compile exec:java -Dexec.args="当前目录有哪些文件？"
-```
+从 `src/main/java/io/github/x03b5/agent/dto/` 下各协议的 `Request` 开始读。每个 record 的 JavaDoc 用 `@param` 说明字段用途、关联关系和出现条件。协议类顶部附官方链接。Java 的驼峰名通过 `@JsonProperty` 映射到线上键名，序列化时省略空值和空工具列表。
 
-可选设置 `ANTHROPIC_MESSAGES_URL`（默认 `https://api.anthropic.com/v1/messages`）。
+| 协议类 | 普通响应 | SSE 帧 | 关联工具结果 |
+| --- | --- | --- | --- |
+| ChatCompletions | Response → Choice → ChatMessage | Chunk → ChunkChoice → Delta | tool_call_id 引用 Call.id |
+| Responses | Response → OutputItem | Event → response.completed | call_id 引用 FunctionCall.callId，区别于条目 id |
+| AnthropicMessages | Response → Block | Event → Delta | tool_use_id 引用 ToolUse.id |
 
-## 建议 IDE 断点路径
+建议先运行 `ProtocolConversionTest.requestFactoriesTranslateOneHistoryIntoThreeWireFormats`。它把同一段含两次工具调用的历史传给三个工厂，单步调试时可以直接比较请求对象，无需 HTTP 服务或模型。Java 25 下，工厂用 `switch` 模式匹配和 record 解构分派 `sealed interface` 消息类型，由编译器保证分支穷尽，具体字段交给对应的子对象构造。必须跟随历史回传的推理信息保存在各协议私有的 `Replay` 实现里，不输出到终端。
 
-1. 在 `AgentContext.main` 启动无参数离线演示，先不碰网络即可完整走通循环。
-2. 在 `AgentLoop.run` 打断点：观察第 1 步模型返回 `ToolCall`、第 2 步 `execute(call)` 生成 `ToolResult` 并追加为 `ToolResults`、第 3 步把带工具结果的历史再次发给模型并拿到最终 `AssistantMessage`。
-3. 在 `AnthropicClient.buildRequestBody` 与 `parseResponse` 打断点：对照查看内部 `Message` 如何映射为 Anthropic Messages API 的 `tool_use` / `tool_result` JSON 结构。
+`SseReader.next` 逐行读取，遇到空行后把单帧数据解析为协议 DTO。每次流式请求都创建独立的累积器，避免不同轮次共用半截工具参数。
+
+- `ChatStreamAccumulator` 按工具调用的 `index` 拼接交错的参数片段，等待 `[DONE]`。
+- `ResponsesStreamAccumulator` 从 `response.completed` 取得完整的 `output`，复用普通响应的转换逻辑。
+- `AnthropicStreamAccumulator` 按内容块拼接 `partial_json`，等待 `message_stop`。下一次请求由 `AnthropicMessages.Request.from` 把同一轮的工具结果合并为一条 `user` 消息。
+
+这里覆盖文本和客户端函数工具所用的协议字段。添加工具时，`AgentTool.inputSchema()` 返回 `ToolSchema`，properties 的键是工具自定义参数名。目前的标量属性定义支持类型、说明和字符串枚举。执行时的动态实参继续使用 JsonNode。新增协议能力时请同步更新对应 DTO 和 `ProtocolDtoTest`。
 
 ## 测试
 
 ```sh
-mvn test
+mvn test                         # 模拟响应和本机回环 HTTP，不需要模型
+mvn test -Dsplash=true           # 额外运行三种协议的真实 Qwen4 集成测试
 ```
 
-- `AgentLoopTest`：验证直接回答、单轮上下文隔离、未知工具/非法参数回填纠错、`MAX_STEPS = 8` 保护以及模型异常透传。
-- `AnthropicClientTest`：使用本机回环 `HttpServer` 验证多工具调用、第二轮 `tool_use_id` 对齐与 `is_error` 标记，以及拦截未完成的 `max_tokens` 响应。
-
-## 下一阶段预告（`stage-2-multi-protocol`）
-
-完成本阶段后，可切换到 `stage-2-multi-protocol` 学习：
-- 同时适配 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 三种协议的强类型 DTO；
-- 手写 `SseReader` 与三套流式累加器，实现逐字流式输出与工具参数分片拼接；
-- 多轮内存会话历史、异常回滚、交互式 REPL（`/reset`、`/exit`）与指数退避重试策略。
+真实集成测试会向本机 Splash 发送合成问题并调用只读工具。模型回答具有随机性。

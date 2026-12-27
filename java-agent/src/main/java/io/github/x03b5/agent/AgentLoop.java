@@ -5,10 +5,8 @@ import io.github.x03b5.agent.tools.AgentTool;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
-/**
- * 核心 Agent Loop：模型思考 →（可选）调用工具 → 回填结果 → 再次请求模型，直到给出最终回答或达到步数上限。
- */
 public class AgentLoop {
     static final int MAX_STEPS = 8;
     private final LlmClient client;
@@ -20,12 +18,18 @@ public class AgentLoop {
     }
 
     public void run(List<Message> messages) throws IOException, InterruptedException {
+        run(messages, null);
+    }
+
+    public void run(List<Message> messages, Consumer<String> onText) throws IOException, InterruptedException {
         for (int step = 1; step <= MAX_STEPS; step++) {
-            // 1. 请求模型并保存原始回复，后续回填工具结果时才能对齐调用 ID。
-            AssistantMessage reply = client.chat(List.copyOf(messages), tools);
+            // 1. 保留模型的原始决策，下一次请求才知道工具结果对应哪次调用。
+            var snapshot = List.copyOf(messages);
+            AssistantMessage reply = onText == null ? client.chat(snapshot, tools)
+                    : client.stream(snapshot, tools, onText);
             messages.add(reply);
 
-            // 2. 没有工具调用时，说明模型已产出最终回答，结束循环。
+            // 2. 只有模型不再要求调用工具时，才得到最终回答。
             if (reply.toolCalls().isEmpty()) {
                 return;
             }
@@ -33,7 +37,7 @@ public class AgentLoop {
                 throw new IllegalStateException("达到模型调用上限 " + MAX_STEPS + "，停止执行");
             }
 
-            // 3. 按顺序执行所有工具调用，把正常输出或错误信息统一回填给模型。
+            // 3. 按调用顺序执行，回填结果。下一轮由模型决定是否继续。
             List<ToolResult> results = new ArrayList<>();
             for (ToolCall call : reply.toolCalls()) {
                 results.add(execute(call));

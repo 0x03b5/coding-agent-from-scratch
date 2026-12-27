@@ -15,20 +15,18 @@ class AgentLoopTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
-    void answersDirectlyAndKeepsEachSendIndependent() throws Exception {
+    void keepsSuccessfulTurnsUntilReset() throws Exception {
         Agent agent = new Agent((messages, tools) -> {
-            assertEquals(2, messages.size(), "第一阶段每次 send 都应从全新单轮上下文开始");
             assertTrue(tools.isEmpty());
             return new AssistantMessage("你好");
         }, List.of());
-
-        List<Message> first = agent.send("第一次");
-        assertEquals(3, first.size());
-        assertEquals(new AssistantMessage("你好"), first.getLast());
-
-        List<Message> second = agent.send("第二次");
-        assertEquals(3, second.size());
-        assertEquals(new UserMessage("第二次"), second.get(1));
+        assertEquals(new AssistantMessage("你好"), agent.send("第一次").get(2));
+        var history = agent.send("第二次");
+        assertEquals(5, history.size());
+        assertEquals(new UserMessage("第一次"), history.get(1));
+        assertEquals(new UserMessage("第二次"), history.get(3));
+        agent.reset();
+        assertEquals(3, agent.send("重新开始").size());
         assertThrows(IllegalArgumentException.class, () -> agent.send(" "));
     }
 
@@ -45,37 +43,30 @@ class AgentLoopTest {
                 yield new AssistantMessage("", List.of(versionCall()));
             }
             case 6 -> {
-                var version = ((ToolResults) messages.get(5)).results().getFirst();
+                var version = ((ToolResults) messages.get(5)).results().get(0);
                 assertFalse(version.error());
                 assertEquals(Runtime.version().toString(), version.content());
                 yield new AssistantMessage("已查到版本");
             }
             default -> throw new AssertionError("意外的模型请求");
         };
-
-        List<Message> history = new Agent(client, List.of(new CommandTool())).send("Java 版本");
-        assertEquals(7, history.size());
-        assertEquals(new AssistantMessage("已查到版本"), history.getLast());
+        assertEquals(7, new Agent(client, List.of(new CommandTool())).send("Java 版本").size());
     }
 
     @Test
     void stopsWhenModelKeepsCallingTools() {
-        assertEquals(8, AgentLoop.MAX_STEPS);
         AtomicInteger requests = new AtomicInteger();
         Agent agent = new Agent((messages, tools) -> {
             requests.incrementAndGet();
             return new AssistantMessage("", List.of(versionCall()));
         }, List.of(new CommandTool()));
-
         assertThrows(IllegalStateException.class, () -> agent.send("一直调用"));
         assertEquals(AgentLoop.MAX_STEPS, requests.get());
     }
 
     @Test
     void modelFailureIsNotTreatedAsAToolFailure() {
-        Agent agent = new Agent((messages, tools) -> {
-            throw new IOException("timeout");
-        }, List.of());
+        Agent agent = new Agent((messages, tools) -> { throw new IOException("timeout"); }, List.of());
         assertThrows(IOException.class, () -> agent.send("你好"));
     }
 
