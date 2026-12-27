@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 public class AgentContext {
     static final String DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:18354/v1";
@@ -41,6 +42,10 @@ public class AgentContext {
             int maxRetries,
             String baseUrl,
             String model,
+            String sessionId,
+            Path sessionDir,
+            boolean resume,
+            int maxContextTokens,
             List<String> positional) {
     }
 
@@ -60,19 +65,52 @@ public class AgentContext {
         AuditLogger auditLogger = options.auditLogPath() == null
                 ? AuditLogger.NOOP
                 : new JsonlAuditLogger(options.auditLogPath());
+
         LlmClient client;
+        String resolvedModel;
         String endpointSummary;
         if (options.local()) {
             LocalConfig localConfig = resolveLocalConfig(options.baseUrl(), options.model(), System.getenv());
             client = localClient(protocol, localConfig, options.timeout(), options.maxRetries());
+            resolvedModel = localConfig.model();
             endpointSummary = localConfig.baseUrl() + " (" + localConfig.model() + ")";
         } else {
             RemoteConfig remoteConfig = resolveRemoteConfig(protocol, options.baseUrl(), options.model(), System.getenv());
             client = createClient(protocol, remoteConfig.baseUrl(), remoteConfig.apiKey(), remoteConfig.model(),
                     options.timeout(), options.maxRetries());
+            resolvedModel = remoteConfig.model();
             endpointSummary = remoteConfig.baseUrl() + " (" + remoteConfig.model() + ")";
         }
-        var agent = new Agent(client, tools, approver, auditLogger);
+
+        Path sessionDir = options.sessionDir() != null
+                ? options.sessionDir()
+                : workspace.root().resolve(".agent").resolve("sessions");
+        boolean sessionMode = options.interactive()
+                || positional.isEmpty()
+                || options.sessionId() != null
+                || options.resume()
+                || options.sessionDir() != null;
+        SessionStore sessionStore = sessionMode ? new SessionStore(sessionDir) : null;
+        ContextCompactor compactor = new ContextCompactor(options.maxContextTokens());
+        String initialSessionId = options.sessionId() != null
+                ? options.sessionId()
+                : SessionStore.generateSessionId();
+
+        var agent = new Agent(
+                client, tools, approver, auditLogger, compactor, sessionStore, initialSessionId, protocol, resolvedModel);
+
+        boolean resumed = false;
+        if (sessionStore != null) {
+            if (options.sessionId() != null) {
+                resumed = agent.loadSession(options.sessionId());
+            } else if (options.resume()) {
+                Optional<SessionRecord> latest = sessionStore.findLatest();
+                if (latest.isPresent()) {
+                    agent.restore(latest.get());
+                    resumed = true;
+                }
+            }
+        }
 
         if (!positional.isEmpty()) {
             ask(agent, String.join(" ", positional), options.stream());
@@ -83,18 +121,90 @@ public class AgentContext {
 
         IO.println("工作目录：" + workspace.root());
         IO.println("模型配置：" + endpointSummary);
+        IO.println("会话配置：id=" + agent.sessionId()
+                + ", dir=" + sessionStore.directory()
+                + ", maxContext=" + options.maxContextTokens());
+        if (resumed) {
+            IO.println("已恢复历史会话：" + agent.contextStats().format() + " | " + agent.usage().format());
+        }
         IO.println("SDK 配置：timeout=" + options.timeout().toSeconds() + "s, maxRetries=" + options.maxRetries()
                 + (options.auditLogPath() == null ? "" : ", auditLog=" + options.auditLogPath().toAbsolutePath().normalize()));
         if (options.autoApprove()) {
             IO.println("注意：已启用 --auto-approve，写入与 Shell 工具将自动放行。");
         }
-        IO.println("多轮对话（" + protocol + "），/usage 查看用量，/reset 清空上下文与会话授权，/exit 退出。");
+        IO.println("多轮对话（" + protocol + "），命令：/usage /compact /sessions /save /load <id> /reset /exit");
         while (true) {
             String input = IO.readln("你> ");
             if (input == null || input.equals("/exit")) return;
             if (input.isBlank()) continue;
             if (input.equals("/usage")) {
+                IO.println("当前会话：" + agent.sessionId());
                 IO.println(agent.usage().format());
+                IO.println(agent.contextStats().format());
+                continue;
+            }
+            if (input.equals("/compact")) {
+                try {
+                    CompactionResult result = agent.compact();
+                    if (result.compacted()) {
+                        IO.println(String.format(
+                                "上下文已压缩：消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
+                                result.beforeMessages(), result.afterMessages(),
+                                result.beforeTokens(), result.afterTokens()));
+                    } else {
+                        IO.println(String.format(
+                                "当前轮次不足，无需压缩（消息 %d 条，估算 ~%d tokens）。",
+                                result.beforeMessages(), result.beforeTokens()));
+                    }
+                } catch (IOException | IllegalStateException e) {
+                    System.err.println("压缩失败：" + e.getMessage());
+                }
+                continue;
+            }
+            if (input.equals("/sessions")) {
+                try {
+                    List<SessionSummary> sessions = sessionStore.list();
+                    if (sessions.isEmpty()) {
+                        IO.println("暂无已保存的会话（目录：" + sessionStore.directory() + "）。");
+                    } else {
+                        for (SessionSummary s : sessions) {
+                            String marker = s.sessionId().equals(agent.sessionId()) ? "* " : "  ";
+                            IO.println(String.format(
+                                    "%s%s | 更新=%s | 消息=%d | 总Token=%d | 压缩=%d",
+                                    marker, s.sessionId(), s.updatedAt(),
+                                    s.messageCount(), s.totalTokens(), s.compactions()));
+                        }
+                    }
+                } catch (IOException e) {
+                    System.err.println("读取会话列表失败：" + e.getMessage());
+                }
+                continue;
+            }
+            if (input.equals("/save")) {
+                try {
+                    Path saved = agent.saveSession();
+                    IO.println("已保存会话 " + agent.sessionId() + " -> " + saved);
+                } catch (IOException e) {
+                    System.err.println("保存会话失败：" + e.getMessage());
+                }
+                continue;
+            }
+            if (input.equals("/load") || input.startsWith("/load ")) {
+                String targetId = input.length() > 5 ? input.substring(5).trim() : "";
+                if (targetId.isEmpty()) {
+                    IO.println("用法：/load <session-id>");
+                    continue;
+                }
+                try {
+                    if (agent.loadSession(targetId)) {
+                        IO.println("已加载会话 " + agent.sessionId() + "（已清空本会话已记住的工具授权）。");
+                        IO.println(agent.contextStats().format());
+                    } else {
+                        IO.println("未找到会话：" + targetId);
+                    }
+                } catch (IllegalArgumentException | IOException e) {
+                    System.err.println("加载会话失败：" + e.getMessage());
+                }
                 continue;
             }
             if (input.equals("/reset")) {
@@ -121,6 +231,10 @@ public class AgentContext {
         int maxRetries = SdkSupport.DEFAULT_MAX_RETRIES;
         String baseUrl = null;
         String model = null;
+        String sessionId = null;
+        Path sessionDir = null;
+        boolean resume = false;
+        int maxContextTokens = ContextCompactor.DEFAULT_MAX_CONTEXT_TOKENS;
         var positional = new ArrayList<String>();
 
         for (int i = 0; i < args.length; i++) {
@@ -130,12 +244,17 @@ public class AgentContext {
                 case "--local" -> local = true;
                 case "--interactive" -> interactive = true;
                 case "--auto-approve" -> autoApprove = true;
+                case "--resume" -> resume = true;
                 case "--workspace" -> workspacePath = Path.of(requireFlagValue(args, ++i, "--workspace"));
                 case "--audit-log" -> auditLogPath = Path.of(requireFlagValue(args, ++i, "--audit-log"));
                 case "--timeout" -> timeout = parseTimeoutSeconds(requireFlagValue(args, ++i, "--timeout"));
                 case "--max-retries" -> maxRetries = parseNonNegativeInt(requireFlagValue(args, ++i, "--max-retries"), "--max-retries");
                 case "--base-url" -> baseUrl = requireFlagValue(args, ++i, "--base-url");
                 case "--model" -> model = requireFlagValue(args, ++i, "--model");
+                case "--session" -> sessionId = SessionStore.validateSessionId(requireFlagValue(args, ++i, "--session"));
+                case "--session-dir" -> sessionDir = Path.of(requireFlagValue(args, ++i, "--session-dir"));
+                case "--max-context-tokens" -> maxContextTokens = parsePositiveInt(
+                        requireFlagValue(args, ++i, "--max-context-tokens"), "--max-context-tokens");
                 default -> {
                     if (arg.startsWith("--workspace=")) {
                         workspacePath = Path.of(requireInlineValue(arg, "--workspace="));
@@ -149,6 +268,13 @@ public class AgentContext {
                         baseUrl = requireInlineValue(arg, "--base-url=");
                     } else if (arg.startsWith("--model=")) {
                         model = requireInlineValue(arg, "--model=");
+                    } else if (arg.startsWith("--session=")) {
+                        sessionId = SessionStore.validateSessionId(requireInlineValue(arg, "--session="));
+                    } else if (arg.startsWith("--session-dir=")) {
+                        sessionDir = Path.of(requireInlineValue(arg, "--session-dir="));
+                    } else if (arg.startsWith("--max-context-tokens=")) {
+                        maxContextTokens = parsePositiveInt(
+                                requireInlineValue(arg, "--max-context-tokens="), "--max-context-tokens");
                     } else {
                         positional.add(arg);
                     }
@@ -166,6 +292,10 @@ public class AgentContext {
                 maxRetries,
                 baseUrl,
                 model,
+                sessionId,
+                sessionDir,
+                resume,
+                maxContextTokens,
                 List.copyOf(positional));
     }
 
@@ -206,11 +336,15 @@ public class AgentContext {
     }
 
     private static Duration parseTimeoutSeconds(String raw) {
-        int seconds = parseNonNegativeInt(raw, "--timeout");
-        if (seconds < 1) {
-            throw new IllegalArgumentException("--timeout 必须大于等于 1 秒");
+        return Duration.ofSeconds(parsePositiveInt(raw, "--timeout"));
+    }
+
+    private static int parsePositiveInt(String raw, String flag) {
+        int value = parseNonNegativeInt(raw, flag);
+        if (value < 1) {
+            throw new IllegalArgumentException(flag + " 必须大于等于 1");
         }
-        return Duration.ofSeconds(seconds);
+        return value;
     }
 
     private static int parseNonNegativeInt(String raw, String flag) {
@@ -331,19 +465,24 @@ public class AgentContext {
     }
 
     /**
-     * 离线演示（prod-sdk）：在临时目录内演练只读自动放行、写入审批、编辑拒绝、Token 用量统计与 JSONL 工具审计日志。
+     * 离线演示（stage-4-session-context）：在临时目录内完整演练
+     * 多轮工具调用与审批 → 会话持久化落盘 → 新建 Agent 跨实例恢复 → 上下文压缩 → Token 预算与 JSONL 审计。
      */
     private static void runOfflineDemo() throws IOException, InterruptedException {
-        Path tempDir = Files.createTempDirectory("java-agent-prod-sdk-demo-");
+        Path tempDir = Files.createTempDirectory("java-agent-stage-4-demo-");
         try {
             Files.writeString(tempDir.resolve("README.txt"),
-                    "Hello from prod-sdk demo!\nWorkspace sandbox + observability.\n", StandardCharsets.UTF_8);
+                    "Hello from stage-4-session-context demo!\nWorkspace sandbox + session persistence + compaction.\n",
+                    StandardCharsets.UTF_8);
             Path auditFile = tempDir.resolve("audit.jsonl");
+            Path sessionDir = tempDir.resolve(".agent/sessions");
             Workspace workspace = new Workspace(tempDir);
             List<AgentTool> tools = DefaultTools.create(workspace);
             var auditLogger = new JsonlAuditLogger(auditFile);
+            var sessionStore = new SessionStore(sessionDir);
+            var compactor = new ContextCompactor(4096, ContextCompactor.DEFAULT_THRESHOLD_RATIO, 2);
 
-            IO.println("离线演示（prod-sdk）：模型回复为脚本模拟，工具、用量统计与 JSONL 审计在临时目录真实执行，无需 API Key。");
+            IO.println("离线演示（stage-4-session-context）：模型回复为脚本模拟，工具、审批、会话落盘/恢复、压缩与审计均为真实执行，无需 API Key。");
             IO.println("临时工作目录：" + workspace.root());
 
             ToolApprover demoApprover = request -> {
@@ -356,48 +495,92 @@ public class AgentContext {
                 return decision;
             };
 
-            var demo = new Agent(AgentContext::demoReply, tools, demoApprover, auditLogger);
-            List<Message> history = demo.send("检查当前工作目录，创建 notes.txt，并尝试修改 README.txt。");
-            for (Message message : history) {
-                if (message instanceof SystemMessage) continue;
-                IO.println(message);
+            // 1. 第一个 Agent 实例执行 3 轮对话（含工具调用、审批通过/拒绝），每轮自动落盘
+            var agent1 = new Agent(
+                    AgentContext::demoReply, tools, demoApprover, auditLogger,
+                    compactor, sessionStore, "demo-session", "demo", "offline-mock");
+            agent1.send("检查当前工作目录，创建 notes.txt，并尝试修改 README.txt。");
+            agent1.send("总结一下当前工作目录中的关键文件。");
+            agent1.send("接下来还需要注意哪些风险控制？");
+
+            IO.println("\n[阶段 A] 首个 Agent 执行完成并已自动持久化会话：");
+            for (SessionSummary s : sessionStore.list()) {
+                IO.println("  会话文件：" + s.sessionId() + ".json | 消息=" + s.messageCount()
+                        + " | 累计Token=" + s.totalTokens() + " | 压缩次数=" + s.compactions());
             }
-            IO.println(demo.usage().format());
-            IO.println("JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
-            Files.readAllLines(auditFile).forEach(line -> IO.println("  " + line));
-            IO.println("验证 README.txt 未被修改：" + Files.readString(workspace.root().resolve("README.txt")).trim());
-            IO.println("验证 notes.txt 已写入：" + Files.readString(workspace.root().resolve("notes.txt")).trim());
+
+            // 2. 创建全新的 Agent 实例并从磁盘恢复会话
+            var agent2 = new Agent(
+                    AgentContext::demoReply, tools, demoApprover, auditLogger,
+                    compactor, sessionStore, "placeholder", "demo", "offline-mock");
+            boolean loaded = agent2.loadSession("demo-session");
+            IO.println("\n[阶段 B] 全新 Agent 跨实例恢复会话：" + (loaded ? "成功" : "失败")
+                    + "（sessionId=" + agent2.sessionId() + "）");
+            IO.println("  恢复后 " + agent2.contextStats().format());
+
+            // 3. 触发手动上下文压缩：将较早轮次（含多步工具调用）压缩为摘要，保留最近 2 轮原文
+            CompactionResult compacted = agent2.compact();
+            IO.println("\n[阶段 C] 执行 /compact 上下文压缩：");
+            IO.println(String.format("  结果：compacted=%s | 消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
+                    compacted.compacted(), compacted.beforeMessages(), compacted.afterMessages(),
+                    compacted.beforeTokens(), compacted.afterTokens()));
+            IO.println("  压缩摘要：" + compacted.summary());
+
+            IO.println("\n[阶段 D] 最终观测指标与审计日志：");
+            IO.println("  " + agent2.usage().format());
+            IO.println("  " + agent2.contextStats().format());
+            IO.println("  JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
+            Files.readAllLines(auditFile).forEach(line -> IO.println("    " + line));
+            IO.println("  验证 README.txt 未被修改：" + Files.readString(workspace.root().resolve("README.txt")).trim());
+            IO.println("  验证 notes.txt 已写入：" + Files.readString(workspace.root().resolve("notes.txt")).trim());
         } finally {
             deleteRecursively(tempDir);
         }
     }
 
     private static AssistantMessage demoReply(List<Message> messages, List<AgentTool> tools) {
-        long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
-        return switch ((int) toolTurns) {
-            case 0 -> new AssistantMessage("先查看目录并读取 README.txt（只读工具自动执行）。", List.of(
-                    new ToolCall("demo-1", "list_files", JsonNodeFactory.instance.objectNode()),
-                    new ToolCall("demo-2", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt"))
-            ), null, Usage.of(120, 35), 18);
-            case 1 -> new AssistantMessage("接下来写入 notes.txt（需要审批）。", List.of(
-                    new ToolCall("demo-3", "write_file", JsonNodeFactory.instance.objectNode()
-                            .put("path", "notes.txt")
-                            .put("content", "prod-sdk demo note\n"))
-            ), null, Usage.of(180, 42), 21);
-            case 2 -> new AssistantMessage("现在尝试修改 README.txt（演示用户拒绝审批）。", List.of(
-                    new ToolCall("demo-4", "edit_file", JsonNodeFactory.instance.objectNode()
-                            .put("path", "README.txt")
-                            .put("old_text", "Hello")
-                            .put("new_text", "Hi"))
-            ), null, Usage.of(220, 38), 19);
-            default -> {
-                ToolResults last = (ToolResults) messages.getLast();
-                String deniedReason = last.results().getFirst().content();
-                yield new AssistantMessage("演示完成：已自动执行只读工具 list_files/read_file，已获批创建 notes.txt；"
-                        + "由于「" + deniedReason + "」，已保留 README.txt 原样不变。",
-                        List.of(), null, Usage.of(260, 64), 24);
-            }
-        };
+        // ContextCompactor 摘要请求不传工具
+        if (tools.isEmpty()) {
+            return new AssistantMessage(
+                    "已检查工作目录并读取 README.txt；已获批创建 notes.txt；尝试修改 README.txt 时被用户拒绝，原文件保持未变。",
+                    List.of(), null, Usage.of(95, 42), 14);
+        }
+        long userTurns = messages.stream().filter(m -> m instanceof UserMessage).count();
+        if (userTurns == 1) {
+            long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
+            return switch ((int) toolTurns) {
+                case 0 -> new AssistantMessage("先查看目录并读取 README.txt（只读工具自动执行）。", List.of(
+                        new ToolCall("demo-1", "list_files", JsonNodeFactory.instance.objectNode()),
+                        new ToolCall("demo-2", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt"))
+                ), null, Usage.of(120, 35), 18);
+                case 1 -> new AssistantMessage("接下来写入 notes.txt（需要审批）。", List.of(
+                        new ToolCall("demo-3", "write_file", JsonNodeFactory.instance.objectNode()
+                                .put("path", "notes.txt")
+                                .put("content", "stage-4 demo note\n"))
+                ), null, Usage.of(180, 42), 21);
+                case 2 -> new AssistantMessage("现在尝试修改 README.txt（演示用户拒绝审批）。", List.of(
+                        new ToolCall("demo-4", "edit_file", JsonNodeFactory.instance.objectNode()
+                                .put("path", "README.txt")
+                                .put("old_text", "Hello")
+                                .put("new_text", "Hi"))
+                ), null, Usage.of(220, 38), 19);
+                default -> {
+                    ToolResults last = (ToolResults) messages.getLast();
+                    String deniedReason = last.results().getFirst().content();
+                    yield new AssistantMessage("第一轮完成：已自动执行 list_files/read_file，已获批创建 notes.txt；"
+                            + "由于「" + deniedReason + "」，已保留 README.txt 原样不变。",
+                            List.of(), null, Usage.of(260, 64), 24);
+                }
+            };
+        }
+        if (userTurns == 2) {
+            return new AssistantMessage(
+                    "目录内现有 README.txt（未改动）与新创建的 notes.txt（已记录 stage-4 演示笔记）。",
+                    List.of(), null, Usage.of(210, 48), 16);
+        }
+        return new AssistantMessage(
+                "后续仍需保持写入与 Shell 命令审批，并在切换会话时清空临时工具授权。",
+                List.of(), null, Usage.of(240, 52), 17);
     }
 
     private static void deleteRecursively(Path dir) throws IOException {
