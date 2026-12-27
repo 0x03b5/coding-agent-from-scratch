@@ -393,6 +393,15 @@ func (c Client) buildResponsesParams(history []Object) responses.ResponseNewPara
 					},
 				},
 			})
+		case item["role"] == "assistant" && item["type"] == nil:
+			if text, ok := item["content"].(string); ok {
+				inputItems = append(inputItems, responses.ResponseInputItemParamOfMessage(
+					text,
+					responses.EasyInputMessageRoleAssistant,
+				))
+				continue
+			}
+			inputItems = append(inputItems, openaiparam.Override[responses.ResponseInputItemUnionParam](item))
 		default:
 			inputItems = append(inputItems, openaiparam.Override[responses.ResponseInputItemUnionParam](item))
 		}
@@ -527,7 +536,7 @@ func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParam
 				messages = append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
 				continue
 			}
-			if blocks, ok := item["content"].([]Object); ok {
+			if blocks, ok := objectSlice(item["content"]); ok {
 				contentBlocks := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
 				for _, b := range blocks {
 					isErr, _ := b["is_error"].(bool)
@@ -538,6 +547,12 @@ func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParam
 					))
 				}
 				messages = append(messages, anthropic.NewUserMessage(contentBlocks...))
+				continue
+			}
+		}
+		if item["role"] == "assistant" {
+			if text, ok := item["content"].(string); ok {
+				messages = append(messages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(text)))
 				continue
 			}
 		}

@@ -1,41 +1,65 @@
-# Go Coding Agent（`prod-sdk` 生产化官方 SDK 版）
+# Go Coding Agent（`stage-4-session-context` 第四阶段：Session 持久化、上下文压缩与 Token 预算监控）
 
-> **当前分支：`main`（默认指向 `prod-sdk`：官方 SDK + 可观测性与审计）**
+> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> **与上一阶段（`stage-3-tools-approval`）的区别与强化点**：
-> - **官方 Go SDK 替代手写 HTTP/SSE**：删除手写 SSE 解析器 `stream.go`，引入官方 `github.com/openai/openai-go/v3` 与 `github.com/anthropics/anthropic-sdk-go`，统一用官方强类型客户端和流式累加器（`ChatCompletionAccumulator`、Responses 流事件、`anthropic.Message.Accumulate`）实现 Chat Completions / Responses / Anthropic Messages 三种协议。
-> - **生产级可靠性（超时、重试与错误分类）**：基于官方 SDK 内置的 `option.WithRequestTimeout`、`option.WithMaxRetries` 与 `context.Context` 实现可配置重试与超时（CLI 新增 `--timeout <sec>` 默认 120s、`--max-retries <n>` 默认 3），并对 `*openai.Error`、`*anthropic.Error` 及上下文超时/取消做友好分类提示。
-> - **Token 用量与耗时可观测性**：在 `Reply` 上记录 `Usage` 与 `DurationMs`，在 `Agent` 上累计会话级 `SessionUsage`（支持交互命令 `/usage` 查看，`/reset` 时一并清空）。
-> - **结构化工具审计日志（JSONL）**：引入 `AuditEvent` 与 `Agent.AuditLogger`，记录每次工具调用的时间戳、工具名、风险等级、审批决定、耗时、是否出错与摘要；通过 `--audit-log <file>` 可持久化为 JSONL 文件。
-> - **完整保留第三阶段安全能力**：6 个统一工具、规范化工作目录沙箱（防 `..` 穿越与符号链接逃逸）、fail-closed 交互审批（`[y]/[a]/[n]`）、`maxSteps = 12` 及零密钥离线演示全部完整保留。
+> **与上一阶段（`prod-sdk` / `main`）的区别与强化点**：
+> - **Session 持久化与原子落盘（`session.go`）**：新增 `SessionStore` 与 `SessionRecord`，将会话历史、Token 用量与压缩次数以格式化 JSON 原子写入 `<workspaceRoot>/.agent/sessions/<sessionId>.json`（同目录临时文件 + `os.Rename`，防中途崩溃损坏）；严格校验 `sessionId`（`^[a-zA-Z0-9._-]{1,64}$`，拒绝 `/`、`\`、`..` 与空值）防止路径穿越；支持 `--session <id>`、`--session-dir <dir>`、`--resume` 以及每轮成功后自动保存、失败轮次严格回滚且不覆盖磁盘快照。
+> - **上下文窗口 Token 估算与预算监控（`context.go`）**：零依赖确定性估算器 `EstimateTokens(history)`（每条消息固定开销 + ASCII/非 ASCII 字节与字符启发式），通过 `Agent.ContextStats()` 与 `--max-context-tokens <n>`（默认 `32000`）实时监控上下文占用百分比（`/usage` 同步展示会话 ID、Token 统计、预算占比与压缩次数）。
+> - **轮次边界安全的两级上下文压缩（`context.go` & `agent.go`）**：按“真实用户文本提问”切分原子轮次（严格排除 Anthropic `tool_result` 与 Responses `function_call_output`，**绝不拆分 `tool_call` 与 `tool_result`**），保留最近 `KeepRecentTurns`（默认 `2`）轮原样，将更早轮次压缩为三协议通用的摘要交替对。优先调用模型生成中文摘要；若摘要调用失败、返回空文本或误调工具，自动退回确定性抽取式兜底摘要，确保压缩永不中断会话。当估算上下文达到 `75%` 预算时自动压缩，也支持 `/compact` 手动触发。
+> - **增强 REPL 会话管理（`main.go`）**：新增 `/sessions`、`/save`、`/load <id>`（加载时自动清空 `sessionApproved` 审批缓存确保安全）、`/compact`，并升级 `/usage` 与零密钥离线演示（完整演示多轮工具/审批 → 落盘 → 新建 Agent 恢复 → 压缩 → `/usage` 与审计日志）。
+> - **完整保留 `prod-sdk` 全部能力**：官方 OpenAI & Anthropic Go SDK、超时重试与错误分类、6 个统一工具、工作目录沙箱、fail-closed 交互审批、JSONL 审计日志与可配置本地/云端模型全部完整保留。
 >
-> **完整四分支演进路线**：
+> **完整演进路线**：
 > 1. `stage-1-basic-loop`：最小教学版单协议 Agent Loop（理解核心循环与工具调用）。
 > 2. `stage-2-multi-protocol`：纯标准库手写 HTTP/SSE 多协议客户端与多轮 Agent Loop（看清每一层字节与协议细节）。
 > 3. `stage-3-tools-approval`：6 个文件/Shell 工具、工作目录沙箱与 fail-closed 权限审批。
 > 4. `prod-sdk`（`main` 默认指向此分支）：切换官方 OpenAI & Anthropic SDK，补齐超时重试、用量统计、错误分类与 JSONL 审计日志。
+> 5. `stage-4-session-context`（当前分支）：新增 Session 原子持久化/恢复、轮次边界安全的两级上下文压缩与 Token 预算监控。
 
 以下命令均在 `go-agent/` 目录运行。
 
 ## 快速开始
 
 ```sh
-# 离线演示（无需 API Key）：在自动清理的临时目录演示只读放行、写入审批、编辑拒绝、Token 用量与审计记录
+# 离线演示（无需 API Key）：在临时目录完整演示多轮工具审批 -> 落盘保存 -> 新建 Agent 恢复 -> 上下文压缩 -> 用量与审计汇总
 go run .
 
-# 本机默认预设（Splash）多轮对话，任选一种协议（自动配置本地地址与占位密钥）
+# 本机默认预设（Splash）多轮对话，自动生成 sessionId 并落盘保存
 go run . --local chat
 go run . --local responses
 go run . --local anthropic
 
-# 生产常用参数组合：指定沙箱目录、开启 JSONL 审计日志、自定义超时与重试次数
-go run . --local chat --workspace /tmp/demo-project --audit-log /tmp/agent-audit.jsonl --timeout 60 --max-retries 2 --interactive
+# 指定会话 ID、自定义会话目录与上下文预算上限
+go run . --local chat --session refactor-auth --session-dir /tmp/agent-sessions --max-context-tokens 16000
 
-# 仅在可信沙箱中跳过交互审批
-go run . --local chat --workspace /tmp/demo-project --auto-approve --no-stream "请调用 runtime_version 工具查询 Go 版本"
+# 恢复最近一次会话（或配合 --session <id> 恢复指定会话）
+go run . --local chat --resume
+go run . --local chat --session refactor-auth --resume
+
+# 生产常用参数组合：沙箱目录 + 持久化会话 + JSONL 审计日志 + 自定义超时与重试
+go run . --local chat --workspace /tmp/demo-project --session sprint-1 --audit-log /tmp/agent-audit.jsonl --timeout 60 --max-retries 2 --interactive
 ```
 
-交互模式支持 `/usage`（查看会话 Token 与耗时统计）、`/reset`（清空上下文、会话审批授权与用量统计）、`/exit`（退出）。
+### 新增 CLI 参数
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--session <id>` | 指定会话 ID（如该 ID 已存在则自动加载继续；否则创建新会话） | 自动生成（如 `20261227-172000-a1b2`） |
+| `--session-dir <dir>` | 指定会话 JSON 存储目录 | `<workspaceRoot>/.agent/sessions` |
+| `--resume` | 恢复最近更新的会话（与 `--session <id>` 联用时强制恢复指定会话） | 关闭 |
+| `--max-context-tokens <n>` | 上下文窗口 Token 预算上限（达 `75%` 时自动触发压缩） | `32000` |
+
+### REPL 交互命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `/usage` | 查看当前会话 ID、请求数、Token 用量、累计耗时、上下文估算（`~X / Y (Z%)`）与压缩次数 |
+| `/compact` | 手动触发上下文压缩，输出压缩前后的消息条数与估算 Token 变化 |
+| `/save` | 立即将当前会话原子保存到磁盘并输出文件路径 |
+| `/sessions` | 按更新时间倒序展示所有已保存会话（消息数、Token、压缩次数） |
+| `/load <id>` | 切换加载另一个已保存会话（自动清空本会话工具审批缓存，确保安全） |
+| `/reset` | 清空上下文历史、审批授权、用量统计与压缩计数 |
+| `/exit` | 退出多轮对话 |
 
 ## Splash 说明
 
@@ -90,11 +114,13 @@ LOCAL_BASE_URL=http://127.0.0.1:18354/v1 LOCAL_MODEL=local/qwen4 go run . --loca
 
 ## 从 Java 对照阅读
 
-`main.go` → `agent.go` → `tools.go` → `client.go`
+`main.go` → `session.go` → `context.go` → `agent.go` → `tools.go` → `client.go`
 
-- **SDK 客户端封装（`client.go`）**：不再手动拼装 HTTP 请求头和逐行解析 SSE；Chat 流式使用 `openai.ChatCompletionAccumulator`，Anthropic 流式使用 `anthropic.Message.Accumulate`，超时与指数退避重试直接交给官方 SDK 的 `option.WithRequestTimeout` / `option.WithMaxRetries`。错误分类使用 `errors.As(err, &oaErr)` / `errors.As(err, &antErr)`，类似 Java 的 `catch (OpenAiException e)` / `catch (AnthropicException e)`。
-- **Agent Loop 与可观测性（`agent.go`）**：`Agent` 在每次模型调用后累加 `SessionUsage`，在每次工具调用（无论允许还是拒绝）后回调 `AuditLogger`。`AuditLogger` 是函数类型 `func(AuditEvent)`，类似 Java 的 `Consumer<AuditEvent>`。
-- **工具与沙箱（`tools.go`）**：与 `stage-3-tools-approval` 保持一致的 6 个工具与风险分级：
+- **会话持久化（`session.go`）**：`SessionRecord` 类似 Java 的不可变记录 DTO（`record SessionRecord(...)`），`SessionStore` 对应仓库类，用 `os.CreateTemp` + `Sync` + `os.Rename` 实现原子替换（类似 Java 的 `Files.createTempFile` + `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`）；`ValidateSessionID` 在拼路径前拦截所有非法片段。
+- **上下文压缩与估算（`context.go`）**：`EstimateTokens` 用确定性 JSON 字节与字符规则估算 Token；`groupHistoryIntoTurns` 把每轮“真实用户提问 + 工具调用/结果 + 助手回复”打包成不可拆分的切片，保证压缩时不会破坏协议配对关系；`buildExtractiveSummary` 提供永不失败的本地兜底摘要。
+- **Agent Loop 与事务提交（`agent.go`）**：`Agent.Send` 在复制切片 `pending` 上完成自动压缩与多步推理，只有本轮成功结束才提交 `a.history`、`a.compactions` 并自动调用 `SaveSession()`；中途报错则完整回滚，不污染内存与磁盘。`LoadSession` / `ApplySession` 在恢复历史时主动清空 `sessionApproved`，避免跨会话继承高风险工具授权。
+- **SDK 客户端封装（`client.go`）**：官方 `openai-go/v3` 与 `anthropic-sdk-go` 同时兼容内存态历史、JSON 反序列化恢复后的历史（`[]any` 块列表）以及压缩生成的标准摘要交替对。
+- **工具与沙箱（`tools.go`）**：完整保留 6 个统一工具与风险分级：
 
 | 工具名 | 风险等级 | 默认行为 | 说明 |
 | --- | --- | --- | --- |
@@ -122,4 +148,4 @@ go test -v -count=1 ./...
 SPLASH_TEST=1 go test -v -count=1 ./...
 ```
 
-第一条无需真实 API Key：通过 `net/http/httptest.NewServer` 端到端验证官方 OpenAI SDK（Chat & Responses 的流式/非流式、工具调用与用量统计）、官方 Anthropic SDK（流式/非流式、工具调用与用量统计）、SDK 错误分类、配置优先级与地址规范化、`SessionUsage` 累计与重置、JSONL 审计日志以及全部 6 个工具与工作目录沙箱安全边界。第二条额外运行对接本机服务的三协议集成测试（默认对接 Splash，同样支持通过 `LOCAL_BASE_URL` 和 `LOCAL_MODEL` 切换本地模型）。
+第一条无需真实 API Key：完整覆盖 `SessionStore` 原子持久化/恢复/排序/防路径穿越、失败轮次不损坏磁盘快照、Token 估算与上下文预算监控、三协议轮次边界安全压缩（含 LLM 摘要与确定性兜底）、自动压缩与手动 `/compact`、官方 OpenAI & Anthropic SDK 端到端测试、SDK 错误分类、JSONL 审计日志以及 6 个工具与工作目录沙箱安全边界。第二条额外运行对接本机服务的三协议集成测试（默认对接 Splash，同样支持通过 `LOCAL_BASE_URL` 和 `LOCAL_MODEL` 切换本地模型）。
