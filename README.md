@@ -2,32 +2,33 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`stage-2-multi-protocol`（第二阶段：手写 HTTP/SSE 多协议与流式输出）**
+**当前分支：`stage-3-tools-approval`（第三阶段：文件 / Shell 工具、工作目录沙箱与权限审批）**
 
 ## 分支学习路径（由浅入深）
 
 仓库按演进阶段划分为五个递进分支，建议按顺序切换阅读：
 
 1. **`stage-1-basic-loop`**（**Stage 1 · Mini Agent 起步**）：零 AI 框架、零厂商 SDK，单轮提问、单一非流式协议（Anthropic Messages）、单一受控只读工具，几十行代码看穿最小 Agent Loop 核心闭环。
-2. **`stage-2-multi-protocol`**（当前分支）：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
-3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
+2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
+3. **`stage-3-tools-approval`**（当前分支）：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
 4. **`main` / `prod-sdk`**：在第三阶段能力之上，改用各语言官方 OpenAI / Anthropic SDK 实现，补齐重试、超时、本地模型配置化、Token 用量统计（`/usage`）与结构化 JSONL 工具审计日志（`--audit-log`）。
 5. **`stage-4-session-context`**：在官方 SDK 基础上，补齐长会话必备的 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
 
-## 与上一阶段（第一阶段：最小单轮 Agent Loop）的区别与强化点
+## 与上一阶段（`stage-2-multi-protocol`）的区别与强化点
 
-相比第一阶段（单协议非流式 + 单轮无历史 + 基础工具演示），本分支主要强化了以下能力：
+相比第二阶段（仅开放受控只读工具 `command`），本分支的核心演进在于让 Agent 真正具备**读写文件与执行命令的“动手能力”**，同时补齐对应的安全边界：
 
-- **多协议统一抽象**：从单一协议扩展到同时支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，三种线上格式归一化为统一内部消息模型，复用同一套 Agent Loop。
-- **SSE 流式输出与工具参数分片组装**：普通文本增量到达即打印；流式工具调用按调用索引组装交错分片，待响应完整结束后再统一执行。
-- **多轮连续对话与失败回滚**：进程内保留会话历史并支持 `/reset`、`/exit`；请求失败或中途断流时回滚未提交的半轮上下文，避免污染后续对话。
-- **四语言对照与离线可测**：统一 Java / Go / TypeScript / Python 的 CLI 参数与核心结构，均内置离线演示、无需 API Key 的单元测试及本机 Splash（`local/qwen4`）联调能力。
+- **6 个统一工具替代单一只读工具**：四语言模块统一提供 `runtime_version`、`list_files`、`read_file`（行号 + `offset`/`limit` + 16KB 截断）、`write_file`、`edit_file`（要求唯一精确匹配，避免误改）、`shell`（`sh -c`、默认 15s / 上限 60s 超时强杀、8KB 输出截断）。
+- **工作目录沙箱边界（`--workspace <dir>`）**：所有文件与 Shell 操作均限制在规范化后的工作目录根路径内，拦截 `..` 路径穿越、越界绝对路径以及符号链接逃逸（含新建文件的祖先目录校验）。
+- **分级权限审批机制**：工具按风险分为 `read_only`（自动放行）、`write` 与 `exec`（默认需人工审批）。交互模式支持 `[y]` 允许本次、`[a]` 本会话同类自动允许（`/reset` 后清空）、`[n]` 拒绝（默认安全拒绝）；非交互模式默认 fail-closed，需显式传入 `--auto-approve` 才自动放行。
+- **拒绝不中断循环**：用户拒绝某次高风险工具调用时，不执行副作用，并将错误结果回填给模型，让模型优雅调整后续回复。
+- **循环上限与离线演示升级**：单轮最多模型调用次数从 8 步提升至 12 步；无参离线演示自动在临时目录中演示「只读自动放行 → `write_file` 审批通过 → `edit_file` 拒绝后优雅收尾」完整链路。
 
 **零 AI 框架，零大模型厂商 SDK。** 所有模块都直接基于基础 HTTP 客户端、JSON 编解码和 SSE 流式解析手写而成，代码简洁、结构透明，适合单步断点调试和跨语言对照阅读。
 
 ## 核心能力
 
-- **最小 Agent Loop**：完整的「调用模型 → 解析 Tool Call → 本地执行工具 → 按调用 ID 回填结果 → 再次推理」闭环（单轮最多 8 次模型调用，防止死循环）。
+- **最小 Agent Loop**：完整的「调用模型 → 解析 Tool Call → 风险校验与权限审批 → 沙箱内执行工具 → 按调用 ID 回填结果 → 再次推理」闭环（单轮最多 12 次模型调用，防止死循环）。
 - **三种主流模型协议**：同一份内部消息历史与工具定义，统一适配：
   - OpenAI Chat Completions（`/v1/chat/completions`）
   - OpenAI Responses（`/v1/responses`）
@@ -35,7 +36,7 @@
 - **流式与非流式输出**：支持普通 JSON 响应与 SSE 流式响应；文本增量到达即输出，分片到达的工具调用参数在完整响应结束后再统一组装执行。
 - **多轮连续对话与失败回滚**：进程内维护会话历史；单轮请求异常或断流时不提交半截上下文，支持 `/reset` 清空会话与 `/exit` 退出。
 - **离线可运行、可测试**：所有模块均内置不依赖外部 API Key 的离线演示模式与单元测试（含本地回环 HTTP 测试）。
-- **受控只读工具**：当前仅开放当前目录非隐藏文件名列表（`list_files`）和运行时版本查询（`java_version` / `runtime_version`），不执行任意 Shell 命令。
+- **文件与 Shell 工具 + 权限审批**：统一提供 `runtime_version`、`list_files`、`read_file`、`write_file`、`edit_file`、`shell` 六个工具；只读工具自动放行，写入与命令执行工具需经交互审批（`[y]/[a]/[n]`）且受工作目录沙箱与超时/输出截断约束。
 
 ## 语言模块总览
 
@@ -133,9 +134,11 @@ cd python-agent && python3 main.py --local chat
 
 常用参数与交互命令：
 
+- `--workspace <dir>`：指定工具允许访问的工作目录根路径（默认为当前目录 `.`）
+- `--auto-approve`：自动允许所有写入与命令执行工具（仅建议用于受控脚本/演示环境）
 - `--no-stream`：关闭 SSE 流式输出，改用普通 JSON 响应
 - `--interactive`：带初始问题启动并在回答后继续多轮交互
-- `/reset`：清空当前进程内的会话历史
+- `/reset`：清空当前进程内的会话历史与本会话已记住的工具授权
 - `/exit`（或 EOF）：退出交互对话
 
 ## 运行测试
@@ -184,7 +187,7 @@ coding-agent-from-scratch/
 
 - [x] **第一阶段**：最小 Agent Loop、Tool Calling、基础消息历史管理
 - [x] **第二阶段**：OpenAI Chat / OpenAI Responses / Anthropic 三种协议、多轮对话、SSE 流式输出与多语言对照实现
-- [ ] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
+- [x] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
 - [ ] **第四阶段**：Session 持久化、上下文压缩与 Token 统计
 - [ ] **第五阶段**：事件总线、插件机制与 Hook
 - [ ] **第六阶段**：MCP、SubAgent 与任务调度
