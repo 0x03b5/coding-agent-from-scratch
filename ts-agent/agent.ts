@@ -1,22 +1,19 @@
 import { opendir } from 'node:fs/promises';
 
-// 相当于 Java 的 Map<String, Object>，用来保存 Anthropic 协议中的消息对象。
+export type Protocol = 'chat' | 'responses' | 'anthropic';
+// 相当于 Java 的 Map<String, Object>，用来保存各协议原始消息对象。
 export type Item = Record<string, unknown>;
 export type Call = { id: string; name: string; args: Item };
 export type Reply = { text: string; calls: Call[]; items: Item[] };
-// 相当于 Java 的 Function<List<Map<String, Object>>, CompletableFuture<Reply>>。
-export type Complete = (messages: readonly Item[]) => Promise<Reply>;
+// Emit 相当于 Java 的 Consumer<String>；Complete 异步返回 Promise<Reply>。
+export type Emit = (text: string) => void;
+export type Complete = (history: readonly Item[], emit?: Emit) => Promise<Reply>;
 
-export const MAX_STEPS = 8;
+const MAX_STEPS = 8;
 
-export const system =
-  '你是编程助手。查询本机信息时必须调用 command 工具。' +
-  '查询运行时版本时传入 command=runtime_version，按工具返回的完整版本回答，不要猜测。';
-
-export const toolDescription =
-  'list_files 列出当前目录最多 50 个非隐藏条目；runtime_version 查询 Node.js 版本。';
-
-export const toolSchema = {
+export const system = '你是编程助手。查询本机信息时必须调用 command 工具。查询运行时版本时传入 command=runtime_version，按工具返回的完整版本回答，不要猜测。';
+export const description = 'list_files 列出当前目录最多 50 个非隐藏条目；runtime_version 查询 Node.js 版本。';
+export const schema = {
   type: 'object',
   required: ['command'],
   additionalProperties: false,
@@ -28,7 +25,7 @@ export const toolSchema = {
   },
 };
 
-// 工具参数来自模型，始终按白名单检查，绝不执行任意 shell 命令。
+// 工具参数来自模型，始终按白名单检查，不执行 shell 字符串。
 export async function execute(call: Call): Promise<string> {
   if (call.name !== 'command' || Object.keys(call.args).length !== 1) {
     throw new Error('未知工具或参数无效');
@@ -56,9 +53,8 @@ export async function execute(call: Call): Promise<string> {
   return names.sort().join(', ');
 }
 
-// 执行模型请求的全部工具调用，并打包成 Anthropic 协议要求的 tool_result 用户消息。
-async function toolResultMessage(calls: readonly Call[]): Promise<Item> {
-  const results: Item[] = [];
+async function toolResults(protocol: Protocol, calls: Call[]): Promise<Item[]> {
+  const items: Item[] = [];
   for (const call of calls) {
     let text: string;
     let failed = false;
@@ -68,54 +64,66 @@ async function toolResultMessage(calls: readonly Call[]): Promise<Item> {
       text = '工具执行失败，请检查工具名和参数';
       failed = true;
     }
-    results.push({
-      type: 'tool_result',
-      tool_use_id: call.id,
-      content: text,
-      is_error: failed,
-    });
+
+    switch (protocol) {
+      case 'chat':
+        items.push({ role: 'tool', tool_call_id: call.id, content: text });
+        break;
+      case 'responses':
+        items.push({ type: 'function_call_output', call_id: call.id, output: text });
+        break;
+      case 'anthropic':
+        items.push({ type: 'tool_result', tool_use_id: call.id, content: text, is_error: failed });
+        break;
+    }
   }
-  return { role: 'user', content: results };
+  if (protocol === 'anthropic') {
+    return [{ role: 'user', content: items }];
+  }
+  return items;
 }
 
-/**
- * 第一阶段最小单轮 Agent：每次 send() 都是独立的单轮对话，不保留跨轮历史。
- */
+/** 一个实例对应一段串行会话。每轮成功后才提交历史。 */
 export class Agent {
   // private readonly 相当于 Java 的 private final。
+  private readonly protocol: Protocol;
   private readonly complete: Complete;
+  private history: Item[] = [];
 
-  constructor(complete: Complete) {
+  constructor(protocol: Protocol, complete: Complete) {
+    this.protocol = protocol;
     this.complete = complete;
   }
 
-  async send(question: string): Promise<string> {
+  reset(): void {
+    this.history = [];
+  }
+
+  async send(question: string, emit?: Emit): Promise<string> {
     if (!question.trim()) {
       throw new Error('问题不能为空');
     }
-
-    const messages: Item[] = [{ role: 'user', content: question }];
+    // ... 将已有消息复制到新数组中，避免失败时污染已提交历史。
+    const pending: Item[] = [...this.history, { role: 'user', content: question }];
     for (let step = 0; step < MAX_STEPS; step++) {
-      // 1. 把当前消息列表发给模型，等待一次完整响应。
-      const reply = await this.complete(messages);
-      messages.push(...reply.items);
+      // await 等待本次模型调用完成；等待期间通过 emit 实时接收流式文字。
+      const reply = await this.complete(pending, emit);
+      pending.push(...reply.items);
 
-      // 2. 如果模型不再要求调用工具，说明已经得到最终回答，结束循环。
       if (reply.calls.length === 0) {
         if (!reply.text.trim()) {
           throw new Error('模型回复为空');
         }
+        this.history = pending;
         return reply.text;
       }
-
       if (step === MAX_STEPS - 1) {
         break;
       }
 
-      // 3. 本地执行工具，把结果按 tool_use_id 回填到消息列表，继续下一轮循环。
-      const resultMessage = await toolResultMessage(reply.calls);
-      messages.push(resultMessage);
+      const results = await toolResults(this.protocol, reply.calls);
+      pending.push(...results);
     }
-    throw new Error(`已达到 ${MAX_STEPS} 次模型调用上限`);
+    throw new Error('已达到 8 次模型调用上限');
   }
 }

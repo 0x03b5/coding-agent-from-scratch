@@ -1,57 +1,69 @@
 # TypeScript · Node.js 24+ Coding Agent
 
-> **当前分支：`stage-1-basic-loop`（Stage 1 · Mini Agent 起步：最小单轮 Agent Loop 与基础工具调用）**
+> **当前分支：`stage-2-multi-protocol`（第二阶段：手写 HTTP/SSE 多协议与流式输出）**
 >
-> **本阶段刻意保持极简**：
-> - 只保留 3 个核心源码文件（`main.ts` → `agent.ts` → `client.ts`），零运行时依赖，直接使用 Node.js 24 原生 TypeScript 执行与内置 `fetch`。
-> - 仅实现**单轮提问**与**非流式 Anthropic Messages API（`/v1/messages`）**，没有多轮 REPL、SSE 流式解析或复杂工具沙箱，方便把全部注意力放在最核心的 **Agent Loop + Tool Calling** 闭环上。
-> - 工具仅开放受控只读白名单 `command`（`runtime_version` 与 `list_files`），避免一开始引入高风险操作。
-> - 完整学习路线：`stage-1-basic-loop`（当前） → `stage-2-multi-protocol`（三协议 + 多轮会话 + SSE 流式） → `stage-3-tools-approval`（6 个文件/Shell 工具 + 工作区沙箱 + 权限审批） → `prod-sdk`（官方 SDK + 用量与审计）。
+> **与第一阶段的区别与强化点**：
+> - 基于 Node.js 24 原生 `fetch` 与异步生成器（`async function*`）零依赖实现 OpenAI Chat、OpenAI Responses、Anthropic Messages 三种协议的普通响应与 SSE 流式解析。
+> - 支持多轮会话历史保留、失败回滚、`/reset` 与 `/exit` 交互，以及多工具调用参数分片组装与按 ID 回填。
+> - 保持受控只读工具（`list_files` / `runtime_version`）和严格 TypeScript 类型检查，便于对照 Java 理解异步流。
+> - 后续进阶请查看分支 `stage-3-tools-approval`（文件/Shell 工具与权限审批）与 `prod-sdk`（官方 SDK 生产化实现）。
 
-独立命令行示例。以下命令都在本模块目录运行。
+独立命令行示例。直接使用语言自带的 HTTP、JSON 和流式读取能力，无需 AI SDK。以下命令都在本模块目录运行。
 
 ## 快速开始
 
 ```sh
-# 离线演示：模拟模型发出一次 tool_use，本地真实执行 runtime_version 并回填结果
+# 离线演示。模拟模型请求，真实查询当前运行时版本。
 node main.ts
 
-# 连接本机 Splash（http://127.0.0.1:18354/v1/messages，模型 local/qwen4，无需 API Key）
-node main.ts --local "请调用工具查询当前 Node.js 版本"
+# 本机 Splash 多轮对话，任选一种协议
+node main.ts --local chat
+node main.ts --local responses
+node main.ts --local anthropic
 
-# 连接云端 Anthropic Messages API
-export ANTHROPIC_API_KEY="你的密钥"
-export ANTHROPIC_MODEL="claude-sonnet-4-5"
-node main.ts "请调用工具列出当前目录的文件"
+# 单次提问，关闭流式输出
+node main.ts --local chat --no-stream "请调用工具查询运行时版本"
 ```
 
-可选环境变量 `ANTHROPIC_MESSAGES_URL`（默认 `https://api.anthropic.com/v1/messages`）。
+`--local` 使用 `http://127.0.0.1:18354/v1` 的 `local/qwen4`，不发送云端密钥。用 `splash status` 确认本机服务可用。`--interactive` 可在单次提问后继续输入。`/reset` 清空会话，`/exit` 或 EOF 退出。只有本进程保留历史。
+
+建议依次输入：
+
+```text
+记住项目代号 MANGO-725。
+请调用 command 工具，参数为 {"command":"runtime_version"}。只回答工具返回的完整版本。
+刚才的项目代号是什么？
+/reset
+/exit
+```
 
 ## 从 Java 对照阅读
 
-按 `main.ts` → `agent.ts` → `client.ts` 顺序通读即可掌握整个闭环：
+main.ts → agent.ts → client.ts
 
-- **`main.ts`**：程序入口。无参数时跑离线演示；有参数时调用一次 `agent.send(question)` 并打印结果。
-- **`agent.ts`**：核心 `Agent.send` 单轮循环（最多 `MAX_STEPS = 8` 步）：
-  1. 把用户问题放进 `messages` 数组，调 `await this.complete(messages)` 请求模型。
-  2. 若 `reply.calls` 为空，返回最终文本结束循环。
-  3. 若模型请求调用工具，通过 `execute` 按白名单执行，把结果打包成 Anthropic `tool_result` 消息并按 `tool_use_id` 回填，再进入下一次循环。
-  - 类型对照：`Item`（`Record<string, unknown>`）相当于 Java 的 `Map<String, Object>`；`private readonly` 相当于 `private final`；`Complete` 函数类型相当于 Java 的单方法函数式接口。
-- **`client.ts`**：非流式 Anthropic HTTP 客户端，使用内置 `fetch` 发送 JSON 请求，校验 `stop_reason`（有工具调用时必须是 `tool_use`，最终文本必须是 `end_turn`），并解析成统一的 `Reply`。
+先在 `Agent.send` 停下。`await` 等待当前异步操作完成，`emit` 是文本回调，类似 Java 的 `Consumer<String>`。`for await` 从异步流逐个取事件。Node 24 能直接运行这里的 TypeScript；仅静态检查需要先 `npm ci`，再 `npm run check`。
 
-## 下一阶段（`stage-2-multi-protocol`）会增加什么
+外层命令行循环每次接收一个用户问题。内层 Agent Loop 每次请求一次模型，若有工具调用，就按调用 ID 回填全部结果，再请求模型。每个问题最多 8 次请求。工具参数需要等完整响应结束后才解析执行；普通文本到达就显示。失败时不会提交半轮历史，已显示的文字不能撤回。
 
-掌握本阶段的单轮循环后，切换到 `stage-2-multi-protocol` 分支可以看到：
-- 扩展至三种协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages。
-- 新增多轮对话 REPL（`/reset`、`/exit`）、失败不污染历史的回滚保护。
-- 手写基于 `async function*` 的 SSE 流式输出与分片工具参数拼接。
+只开放 `runtime_version` 和 `list_files` 两项只读操作。后者只列工作目录前 50 个非隐藏条目，不读取文件内容，不执行任意命令。
 
-## 测试与检查
+## 其他模型服务
+
+省略 `--local` 并提供问题或 `--interactive`。密钥只从环境变量读取。只连接可信服务，提示词、消息历史和工具返回的文件名会发送至对应端点。
+
+| AGENT_PROTOCOL | 端点 | 必填环境变量 |
+| --- | --- | --- |
+| chat | OPENAI_BASE_URL 后加 /chat/completions | OPENAI_MODEL、OPENAI_API_KEY |
+| responses | OPENAI_BASE_URL 后加 /responses | OPENAI_MODEL、OPENAI_API_KEY |
+| anthropic（默认） | ANTHROPIC_MESSAGES_URL 完整地址 | ANTHROPIC_MODEL、ANTHROPIC_API_KEY |
+
+默认基地址为 `https://api.openai.com/v1`，Anthropic 默认 `https://api.anthropic.com/v1/messages`。示例仅覆盖文本和客户端函数工具，未实现持久化、上下文压缩或多用户隔离。
+
+## 测试
 
 ```sh
-# 运行单元测试（无需 API Key，包含本地回环 HTTP 测试）
 node --test *.test.ts
-
-# 严格 TypeScript 类型检查（需先 npm ci 安装 devDependencies）
-npm run check
+SPLASH_TEST=1 node --test *.test.ts
 ```
+
+第一条不需要模型。第二条额外运行三个协议的三轮对话，校验流式文本、工具返回值和非流式的历史记忆。第二轮测试使用 tool_choice 请求工具，普通对话由模型自行决定。模型输出仍可能有随机性。
