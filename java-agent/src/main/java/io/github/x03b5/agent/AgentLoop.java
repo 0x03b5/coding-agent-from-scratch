@@ -2,19 +2,29 @@ package io.github.x03b5.agent;
 
 import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.tools.AgentTool;
+import io.github.x03b5.agent.tools.ToolRisk;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public class AgentLoop {
-    static final int MAX_STEPS = 8;
+    static final int MAX_STEPS = 12;
     private final LlmClient client;
     private final List<AgentTool> tools;
+    private final ToolApprover approver;
+    private final Set<String> sessionApproved = new HashSet<>();
 
     public AgentLoop(LlmClient client, List<AgentTool> tools) {
+        this(client, tools, ToolApprover.DENY_ALL);
+    }
+
+    public AgentLoop(LlmClient client, List<AgentTool> tools, ToolApprover approver) {
         this.client = client;
         this.tools = List.copyOf(tools);
+        this.approver = approver == null ? ToolApprover.DENY_ALL : approver;
     }
 
     public void run(List<Message> messages) throws IOException, InterruptedException {
@@ -46,9 +56,24 @@ public class AgentLoop {
         }
     }
 
+    void clearSessionApprovals() {
+        sessionApproved.clear();
+    }
+
     private ToolResult execute(ToolCall call) {
         for (AgentTool tool : tools) {
             if (tool.name().equals(call.name())) {
+                if (tool.risk() != ToolRisk.READ_ONLY && !sessionApproved.contains(tool.name())) {
+                    var request = new ApprovalRequest(
+                            tool.name(), tool.risk(), tool.approvalSummary(call.input()), call.input());
+                    ApprovalDecision decision = approver.approve(request);
+                    if (decision == null || decision == ApprovalDecision.DENY) {
+                        return new ToolResult(call.id(), "用户拒绝了本次工具调用（" + call.name() + "）", true);
+                    }
+                    if (decision == ApprovalDecision.ALLOW_SESSION) {
+                        sessionApproved.add(tool.name());
+                    }
+                }
                 try {
                     return new ToolResult(call.id(), tool.execute(call.input()), false);
                 } catch (IllegalArgumentException | IOException e) {

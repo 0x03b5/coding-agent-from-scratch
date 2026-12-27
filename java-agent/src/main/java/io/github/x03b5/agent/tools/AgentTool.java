@@ -9,4 +9,12 @@ public interface AgentTool {
     String description();
     ToolSchema inputSchema();
     String execute(JsonNode input) throws IOException;
+
+    default ToolRisk risk() {
+        return ToolRisk.READ_ONLY;
+    }
+
+    default String approvalSummary(JsonNode input) {
+        return name() + " " + (input == null ? "{}" : input.toString());
+    }
 }

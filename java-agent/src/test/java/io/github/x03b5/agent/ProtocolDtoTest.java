@@ -5,13 +5,14 @@ import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.dto.AnthropicMessages;
 import io.github.x03b5.agent.dto.ChatCompletions;
 import io.github.x03b5.agent.dto.Responses;
+import io.github.x03b5.agent.dto.ToolSchema;
 import io.github.x03b5.agent.tools.AgentTool;
-import io.github.x03b5.agent.tools.CommandTool;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.net.URI;
 import java.util.List;
+import java.util.Map;
 
 import static io.github.x03b5.agent.HttpLlmClient.JSON;
 import static org.junit.jupiter.api.Assertions.*;
@@ -23,7 +24,7 @@ class ProtocolDtoTest {
     private final OpenAiResponsesClient responses = new OpenAiResponsesClient(LOCAL, null, "qwen");
     private final AnthropicClient anthropic = new AnthropicClient(LOCAL, null, "qwen");
     private final List<Message> prompt = List.of(new SystemMessage("指令"), new UserMessage("问题"));
-    private final List<AgentTool> tools = List.of(new CommandTool());
+    private final List<AgentTool> tools = List.of(new SampleEnumTool());
 
     @Test
     void eachProtocolUsesItsOwnSystemAndSchemaLocations() {
@@ -42,7 +43,7 @@ class ProtocolDtoTest {
         assertEquals(schema, b.at("/tools/0/parameters"));
         assertEquals(schema, c.at("/tools/0/input_schema"));
         assertFalse(schema.get("additionalProperties").asBoolean());
-        assertEquals("java_version", schema.at("/properties/command/enum/1").asText());
+        assertEquals("beta", schema.at("/properties/mode/enum/1").asText());
     }
 
     @Test
@@ -108,5 +109,28 @@ class ProtocolDtoTest {
         assertTrue(body.at("/messages/0/content/3/input").isObject());
         assertEquals("c1", body.at("/messages/1/content/0/tool_use_id").asText());
         assertTrue(body.at("/messages/1/content/0/is_error").asBoolean());
+    }
+
+    private static final class SampleEnumTool implements AgentTool {
+        @Override
+        public String name() {
+            return "sample";
+        }
+
+        @Override
+        public String description() {
+            return "用于校验 ToolSchema 序列化";
+        }
+
+        @Override
+        public ToolSchema inputSchema() {
+            var mode = new ToolSchema.Property("string", "模式", List.of("alpha", "beta"));
+            return new ToolSchema("object", Map.of("mode", mode), List.of("mode"), false);
+        }
+
+        @Override
+        public String execute(JsonNode input) {
+            return "ok";
+        }
     }
 }

@@ -4,7 +4,7 @@ import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.dto.AnthropicMessages;
 import io.github.x03b5.agent.dto.ChatCompletions;
 import io.github.x03b5.agent.dto.Responses;
-import io.github.x03b5.agent.tools.CommandTool;
+import io.github.x03b5.agent.tools.RuntimeVersionTool;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -23,11 +23,11 @@ class ProtocolConversionTest {
                 new AssistantMessage("", calls), new ToolResults(List.of(
                         new ToolResult("a", "ok", false), new ToolResult("b", "failed", true))));
 
-        var chat = ChatCompletions.Request.from("model", messages, List.of(new CommandTool()), true);
+        var chat = ChatCompletions.Request.from("model", messages, List.of(new RuntimeVersionTool()), true);
         assertEquals(List.of("system", "user", "assistant", "tool", "tool"),
                 chat.messages().stream().map(ChatCompletions.ChatMessage::role).toList());
         assertEquals("b", chat.messages().get(4).toolCallId());
-        assertEquals("command", chat.tools().get(0).function().name());
+        assertEquals("runtime_version", chat.tools().get(0).function().name());
 
         var responses = Responses.Request.from("model", messages, List.of(), false);
         assertEquals("指令", responses.instructions());

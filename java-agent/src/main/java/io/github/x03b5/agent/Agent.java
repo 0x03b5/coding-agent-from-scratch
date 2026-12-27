@@ -8,13 +8,21 @@ import java.util.function.Consumer;
 
 // 一个 Agent 实例对应一个串行、内存中的对话。
 public class Agent {
-    private static final Message SYSTEM = new Message.SystemMessage(
-            "你是一个编程助手。需要本机信息时请调用工具，根据实际结果回答。");
+    private static final Message SYSTEM = new Message.SystemMessage("""
+            你是一个编程助手，可以使用工作目录内的文件与 Shell 工具完成任务：
+            - 只读工具（runtime_version、list_files、read_file）会自动执行；
+            - 写入与命令工具（write_file、edit_file、shell）需要用户审批后才会执行；
+            - 所有文件操作均限制在当前工作目录内，禁止访问目录外路径。
+            请优先阅读相关文件再修改；若某次工具调用被用户拒绝，请尊重用户的决定并调整方案或说明情况。""");
     private final AgentLoop loop;
     private List<Message> history = List.of(SYSTEM);
 
     public Agent(LlmClient client, List<AgentTool> tools) {
-        this.loop = new AgentLoop(client, tools);
+        this(client, tools, ToolApprover.DENY_ALL);
+    }
+
+    public Agent(LlmClient client, List<AgentTool> tools, ToolApprover approver) {
+        this.loop = new AgentLoop(client, tools, approver);
     }
 
     public List<Message> send(String input) throws IOException, InterruptedException {
@@ -36,5 +44,6 @@ public class Agent {
 
     public void reset() {
         history = List.of(SYSTEM);
+        loop.clearSessionApprovals();
     }
 }

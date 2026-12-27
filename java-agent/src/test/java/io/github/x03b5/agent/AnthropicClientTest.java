@@ -3,7 +3,7 @@ package io.github.x03b5.agent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
-import io.github.x03b5.agent.tools.CommandTool;
+import io.github.x03b5.agent.tools.RuntimeVersionTool;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -27,7 +27,7 @@ class AnthropicClientTest {
             String reply = requests.size() == 1 ? """
                     {"stop_reason":"tool_use","content":[
                       {"type":"text","text":"我来查询"},
-                      {"type":"tool_use","id":"a","name":"command","input":{"command":"java_version"}},
+                      {"type":"tool_use","id":"a","name":"runtime_version","input":{}},
                       {"type":"tool_use","id":"b","name":"unknown","input":{}}
                     ]}
                     """ : """
@@ -42,11 +42,11 @@ class AnthropicClientTest {
         server.start();
         try {
             URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/messages");
-            var agent = new Agent(new AnthropicClient(endpoint, "fake-key", "test-model"), List.of(new CommandTool()));
+            var agent = new Agent(new AnthropicClient(endpoint, "fake-key", "test-model"), List.of(new RuntimeVersionTool()));
             List<Message> history = agent.send("查版本");
             assertEquals(new Message.AssistantMessage("完成"), history.get(4));
             assertEquals(2, requests.size());
-            assertEquals("command", requests.get(0).at("/tools/0/name").asText());
+            assertEquals("runtime_version", requests.get(0).at("/tools/0/name").asText());
             assertTrue(requests.get(0).hasNonNull("system"));
             var messages = requests.get(1).get("messages");
             assertEquals(3, messages.size());

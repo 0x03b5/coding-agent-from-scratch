@@ -20,5 +20,9 @@ public record ToolSchema(String type, Map<String, Property> properties, List<Str
      * @param description 可选，供模型理解该值的用途
      * @param allowedValues 可选，对应 enum，本示例支持字符串枚举
      */
-    public record Property(String type, String description, @JsonProperty("enum") List<String> allowedValues) {}
+    public record Property(String type, String description, @JsonProperty("enum") List<String> allowedValues) {
+        public Property(String type, String description) {
+            this(type, description, null);
+        }
+    }
 }
