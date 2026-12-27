@@ -7,6 +7,11 @@ from typing import Any
 
 from agent import Agent, AuditEvent, Call, JsonlAuditLogger, Reply, TextCallback, Usage
 from client import Client, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, PROTOCOLS
+from session import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    SessionStore,
+    validate_session_id,
+)
 from tools import (
     ApprovalRequest,
     DECISION_ALLOW_ONCE,
@@ -14,6 +19,7 @@ from tools import (
     DECISION_DENY,
     RISK_EXEC,
     RISK_WRITE,
+    resolve_workspace_root,
 )
 
 RECOVERABLE_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError)
@@ -46,12 +52,24 @@ def auto_approver(request: ApprovalRequest) -> str:
     return DECISION_ALLOW_ONCE
 
 
+def format_usage_line(agent: Agent) -> str:
+    stats = agent.context_stats()
+    percent = stats.usage_ratio * 100.0
+    return (
+        f"会话 {agent.session_id} | {agent.usage.format_summary()} | "
+        f"上下文 ~{stats.estimated_tokens} / {stats.max_context_tokens} ({percent:.1f}%) | "
+        f"压缩 {stats.compactions} 次"
+    )
+
+
 def run_offline_demo() -> None:
-    """在临时目录运行离线演示：只读放行、写入审批、拒绝处理、Token 统计与 JSONL 审计日志。"""
+    """在临时目录运行 Stage 4 离线演示：多轮工具与审批 -> 落盘 -> 新 Agent 恢复 -> 上下文压缩 -> 用量与审计。"""
     with tempfile.TemporaryDirectory(prefix="agent-demo-") as tmp_dir:
         workspace = Path(tmp_dir)
-        (workspace / "hello.txt").write_text("Hello, prod-sdk!\n", encoding="utf-8")
+        (workspace / "hello.txt").write_text("Hello, stage-4-session-context!\n", encoding="utf-8")
         audit_path = workspace / "audit.jsonl"
+        session_dir = workspace / ".agent" / "sessions"
+        session_store = SessionStore(session_dir)
         audit_events: list[AuditEvent] = []
         file_logger = JsonlAuditLogger(audit_path)
 
@@ -59,66 +77,96 @@ def run_offline_demo() -> None:
             audit_events.append(event)
             file_logger(event)
 
-        step = 0
-
         def demo_complete(history: list[dict[str, Any]], _emit: TextCallback | None) -> Reply:
-            nonlocal step
-            step += 1
-            if step == 1:
-                calls = [
-                    Call("demo-1", "list_files", {}),
-                    Call("demo-2", "read_file", {"path": "hello.txt"}),
-                ]
-                return Reply(
-                    "",
-                    calls,
-                    [{"role": "assistant", "content": "先查看目录与示例文件"}],
-                    usage=Usage(120, 35),
-                    duration_ms=42,
+            last = history[-1]
+            # 响应上下文压缩摘要请求
+            if (
+                len(history) == 1
+                and last.get("role") == "user"
+                and isinstance(last.get("content"), str)
+                and "请将以下较早的对话历史压缩为简洁的中文摘要" in last["content"]
+            ):
+                summary = (
+                    "已完成工作目录检查（hello.txt），写入 notes/summary.txt 获批，"
+                    "edit_file 请求被用户拒绝并保留了原文件内容。"
                 )
-            if step == 2:
-                calls = [
-                    Call(
-                        "demo-3",
-                        "write_file",
-                        {"path": "notes/summary.txt", "content": "prod-sdk demo\n"},
-                    )
-                ]
                 return Reply(
-                    "",
-                    calls,
-                    [{"role": "assistant", "content": "写入摘要文件"}],
-                    usage=Usage(180, 40),
-                    duration_ms=55,
-                )
-            if step == 3:
-                calls = [
-                    Call(
-                        "demo-4",
-                        "edit_file",
-                        {"path": "notes/summary.txt", "old_text": "demo", "new_text": "edited"},
-                    )
-                ]
-                return Reply(
-                    "",
-                    calls,
-                    [{"role": "assistant", "content": "尝试修改摘要文件"}],
-                    usage=Usage(210, 38),
-                    duration_ms=48,
+                    summary,
+                    [],
+                    [{"role": "assistant", "content": summary}],
+                    usage=Usage(110, 42),
+                    duration_ms=28,
                 )
 
-            tool_outputs = [m["content"] for m in history if m.get("role") == "tool"]
-            summary = (
-                f"只读工具自动完成（目录={tool_outputs[0]}，首行={tool_outputs[1]}）；"
-                f"写入审批通过（{tool_outputs[2]}）；"
-                f"编辑审批被拒绝（{tool_outputs[3]}），已保留原文件内容。"
-            )
+            if last.get("role") == "user":
+                question = str(last.get("content", ""))
+                if "查看项目" in question:
+                    calls = [
+                        Call("demo-1", "list_files", {}),
+                        Call("demo-2", "read_file", {"path": "hello.txt"}),
+                    ]
+                    return Reply(
+                        "",
+                        calls,
+                        [{"role": "assistant", "content": "先查看目录与示例文件"}],
+                        usage=Usage(120, 35),
+                        duration_ms=40,
+                    )
+                if "写入摘要" in question:
+                    calls = [
+                        Call(
+                            "demo-3",
+                            "write_file",
+                            {"path": "notes/summary.txt", "content": "stage-4 demo\n"},
+                        ),
+                        Call(
+                            "demo-4",
+                            "edit_file",
+                            {"path": "notes/summary.txt", "old_text": "demo", "new_text": "edited"},
+                        ),
+                    ]
+                    return Reply(
+                        "",
+                        calls,
+                        [{"role": "assistant", "content": "尝试写入并编辑摘要文件"}],
+                        usage=Usage(180, 44),
+                        duration_ms=52,
+                    )
+                if "确认状态" in question:
+                    reply_text = "notes/summary.txt 已写入且原内容保持未改动。"
+                    return Reply(
+                        reply_text,
+                        [],
+                        [{"role": "assistant", "content": reply_text}],
+                        usage=Usage(195, 28),
+                        duration_ms=33,
+                    )
+                reply_text = f"恢复后继续对话成功：当前已恢复历史 {len(history) - 1} 条消息。"
+                return Reply(
+                    reply_text,
+                    [],
+                    [{"role": "assistant", "content": reply_text}],
+                    usage=Usage(220, 36),
+                    duration_ms=37,
+                )
+
+            tool_outputs = [str(m.get("content", "")) for m in history if m.get("role") == "tool"]
+            if len(tool_outputs) == 2:
+                reply_text = f"只读工具完成（目录={tool_outputs[0]}，首行={tool_outputs[1]}）。"
+                return Reply(
+                    reply_text,
+                    [],
+                    [{"role": "assistant", "content": reply_text}],
+                    usage=Usage(150, 32),
+                    duration_ms=35,
+                )
+            reply_text = f"写入审批通过（{tool_outputs[-2]}）；编辑被拒绝（{tool_outputs[-1]}）。"
             return Reply(
-                summary,
+                reply_text,
                 [],
-                [{"role": "assistant", "content": summary}],
-                usage=Usage(240, 62),
-                duration_ms=61,
+                [{"role": "assistant", "content": reply_text}],
+                usage=Usage(210, 48),
+                duration_ms=46,
             )
 
         def demo_approver(request: ApprovalRequest) -> str:
@@ -128,16 +176,44 @@ def run_offline_demo() -> None:
             print(f"离线审批 {risk_badge(request.risk)} {request.tool_name}: {request.summary} -> 拒绝")
             return DECISION_DENY
 
-        agent = Agent(
+        first_agent = Agent(
             "chat",
             demo_complete,
             workspace_root=workspace,
             approver=demo_approver,
             audit_logger=combined_audit,
+            model="offline-demo",
+            session_id="demo-session",
+            session_store=session_store,
         )
-        answer = agent.send("请演示只读工具、写入审批、拒绝处理与可观测性统计")
-        print("离线演示 ·", answer)
-        print("用量统计 ·", agent.usage.format_summary())
+        print("第 1 轮 ·", first_agent.send("请查看项目目录并读取 hello.txt"))
+        print("第 2 轮 ·", first_agent.send("请写入摘要文件并尝试编辑它"))
+        print("第 3 轮 ·", first_agent.send("请确认状态"))
+        saved_path = first_agent.save_session()
+        print(f"会话持久化 · 已保存到 {saved_path.name}（磁盘会话数：{len(session_store.list_sessions())}）")
+
+        resumed_agent = Agent(
+            "chat",
+            demo_complete,
+            workspace_root=workspace,
+            approver=demo_approver,
+            audit_logger=combined_audit,
+            model="offline-demo",
+            session_store=session_store,
+        )
+        loaded = resumed_agent.resume_latest()
+        assert loaded is not None
+        print(f"会话恢复 · 新 Agent 已恢复 {loaded.session_id}（恢复消息 {len(resumed_agent.history)} 条）")
+        print("第 4 轮 ·", resumed_agent.send("恢复后请继续汇报进度"))
+
+        comp = resumed_agent.compact()
+        mode = "回退摘要" if comp.used_fallback else "模型摘要"
+        print(
+            f"上下文压缩 · {mode}：消息 {comp.before_messages} -> {comp.after_messages}，"
+            f"估算 Token ~{comp.before_tokens} -> ~{comp.after_tokens}"
+            f"（压缩 {comp.summarized_turns} 轮，保留最近 {comp.kept_turns} 轮）"
+        )
+        print("用量统计 ·", format_usage_line(resumed_agent))
         decisions = ", ".join(f"{e.tool_name}={e.decision}" for e in audit_events)
         print(f"审计记录 · 共 {len(audit_events)} 条（{decisions}）")
 
@@ -157,15 +233,34 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="单次模型请求超时秒数（默认 120）")
     parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES, help="SDK 自动重试次数（默认 3）")
     parser.add_argument("--audit-log", default="", help="工具调用审计日志输出路径（JSONL 格式）")
+    parser.add_argument("--session", default="", help="指定会话 ID（未指定时自动生成）")
+    parser.add_argument("--session-dir", default="", help="会话存储目录（默认 <workspace>/.agent/sessions）")
+    parser.add_argument("--resume", action="store_true", help="恢复历史会话（配合 --session 指定，或恢复最近会话）")
+    parser.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=DEFAULT_MAX_CONTEXT_TOKENS,
+        help="上下文 Token 预算上限（默认 32000）",
+    )
     parser.add_argument("question", nargs="*")
     args = parser.parse_args()
+
     if args.timeout <= 0:
         parser.error("--timeout 必须大于 0")
     if args.max_retries < 0:
         parser.error("--max-retries 不能小于 0")
+    if args.max_context_tokens <= 0:
+        parser.error("--max-context-tokens 必须大于 0")
+    if args.session:
+        try:
+            validate_session_id(args.session)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     protocol = args.local or os.getenv("AGENT_PROTOCOL", "anthropic")
     if protocol not in PROTOCOLS:
         parser.error("协议应为 chat、responses 或 anthropic")
+
     client = Client.configure(
         protocol,
         bool(args.local),
@@ -174,15 +269,36 @@ def main() -> None:
         base_url=args.base_url or None,
         model=args.model or None,
     )
+    workspace_root = resolve_workspace_root(args.workspace)
+    session_dir = Path(args.session_dir) if args.session_dir else (workspace_root / ".agent" / "sessions")
+    session_store = SessionStore(session_dir)
     approver = auto_approver if args.auto_approve else cli_approver
     audit_logger = JsonlAuditLogger(args.audit_log) if args.audit_log else None
     agent = Agent(
         protocol,
         client.complete,
-        workspace_root=args.workspace,
+        workspace_root=workspace_root,
         approver=approver,
         audit_logger=audit_logger,
+        model=client.model,
+        session_id=args.session or None,
+        session_store=session_store,
+        max_context_tokens=args.max_context_tokens,
     )
+
+    if args.resume:
+        if args.session:
+            loaded = agent.load_session(args.session)
+            print(f"已恢复会话：{loaded.session_id}（消息 {len(loaded.history)} 条，压缩 {loaded.compactions} 次）")
+        else:
+            loaded = agent.resume_latest()
+            if loaded is not None:
+                print(
+                    f"已恢复最近会话：{loaded.session_id}"
+                    f"（消息 {len(loaded.history)} 条，压缩 {loaded.compactions} 次）"
+                )
+            else:
+                print(f"未找到可恢复的历史会话，已新建会话：{agent.session_id}")
 
     def print_part(part: str) -> None:
         print(part, end="", flush=True)
@@ -200,8 +316,9 @@ def main() -> None:
         if not args.interactive:
             return
     print(
-        f"多轮对话（{protocol}，模型：{client.model}，工作目录：{agent.workspace_root}），"
-        "/usage 查看用量，/reset 清空上下文与授权，/exit 退出。"
+        f"多轮对话（{protocol}，模型：{client.model}，会话：{agent.session_id}，"
+        f"工作目录：{agent.workspace_root}）\n"
+        "命令：/usage /sessions /save /load <id> /compact /reset /exit"
     )
     while True:
         try:
@@ -209,7 +326,46 @@ def main() -> None:
             if line == "/exit":
                 break
             if line == "/usage":
-                print("用量统计 ·", agent.usage.format_summary())
+                print("用量统计 ·", format_usage_line(agent))
+            elif line == "/sessions":
+                sessions = session_store.list_sessions()
+                if not sessions:
+                    print("暂无已保存的会话。")
+                else:
+                    for item in sessions:
+                        marker = "*" if item.session_id == agent.session_id else " "
+                        print(
+                            f"{marker} {item.session_id} | {item.protocol} | {item.model or '-'} | "
+                            f"消息 {item.message_count} | ~{item.estimated_tokens} tok | "
+                            f"压缩 {item.compactions} | {item.updated_at}"
+                        )
+            elif line == "/save":
+                saved = agent.save_session()
+                print(f"已保存会话 {agent.session_id} -> {saved}")
+            elif line == "/load" or line.startswith("/load "):
+                target_id = line[len("/load") :].strip()
+                if not target_id:
+                    print("用法：/load <session_id>")
+                else:
+                    loaded = agent.load_session(target_id)
+                    print(
+                        f"已加载会话 {loaded.session_id}"
+                        f"（消息 {len(loaded.history)} 条，压缩 {loaded.compactions} 次，已清空本会话工具授权）"
+                    )
+            elif line == "/compact":
+                result = agent.compact()
+                if result.compacted:
+                    mode = "回退摘要" if result.used_fallback else "模型摘要"
+                    print(
+                        f"上下文压缩完成（{mode}）：消息 {result.before_messages} -> {result.after_messages}，"
+                        f"估算 Token ~{result.before_tokens} -> ~{result.after_tokens}"
+                        f"（压缩 {result.summarized_turns} 轮，保留最近 {result.kept_turns} 轮）"
+                    )
+                else:
+                    print(
+                        f"无需压缩：当前轮次不足（保留最近 {agent.keep_recent_turns} 轮），"
+                        f"消息 {result.before_messages} 条，估算 ~{result.before_tokens} tokens。"
+                    )
             elif line == "/reset":
                 agent.reset()
                 print("已清空上下文、会话授权与用量统计。")

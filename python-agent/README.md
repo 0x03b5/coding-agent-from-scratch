@@ -1,27 +1,26 @@
 # Python 3.10+ Coding Agent
 
-> **当前分支：`main`（指向 `prod-sdk`：接近生产环境，官方 SDK + 可观测性与审计）**
+> **当前分支：`stage-4-session-context`（第四阶段：Session 持久化、上下文压缩与 Token 预算监控）**
 >
-> 在保留第三阶段 6 个受控工具、工作目录沙箱与权限审批的基础上，将手写 `urllib`/SSE 迁移为官方 `openai` 与 `anthropic` Python SDK，并补齐重试/超时配置、Token 用量与延迟统计、JSONL 工具审计日志以及可配置的本地/云端模型端点。
+> 在 `prod-sdk` / `main`（官方 SDK、6 个受控工具、工作目录沙箱、人工审批、用量统计、JSONL 审计日志与可配置本地模型）的基础上，新增零额外依赖的会话持久化（JSON 原子写入）、跨进程恢复、上下文 Token 估算与按轮次边界的自动/手动上下文压缩。
 
-## 四阶段分支渐进学习路线
+## 五阶段分支渐进学习路线
 
 1. **`stage-1-basic-loop`**：最小 Agent 循环（单协议工具调用 + 多轮上下文与失败回滚）。
 2. **`stage-2-multi-protocol`**：零依赖手写 `urllib` + SSE 生成器，看清 OpenAI Chat / Responses / Anthropic Messages 三种协议的底层报文。
 3. **`stage-3-tools-approval`**：在零依赖基础上引入 6 个文件/Shell 工具、工作目录沙箱与人工权限审批。
-4. **`prod-sdk` / `main`（当前分支）**：切换为官方 `openai` / `anthropic` SDK，并加入超时/重试、用量统计、错误分类、JSONL 审计日志与灵活的本地模型配置。
+4. **`prod-sdk` / `main`**：切换为官方 `openai` / `anthropic` SDK，加入超时/重试、用量统计、错误分类、JSONL 审计日志与灵活的本地模型配置。
+5. **`stage-4-session-context`（当前分支）**：新增 `session.py` 实现本地会话持久化、跨实例恢复、上下文窗口 Token 预算监控以及不拆散工具调用对的两级上下文压缩。
 
-## 与上一阶段（`stage-3-tools-approval`）的区别与强化点
+## 与上一阶段（`prod-sdk` / `main`）的区别与强化点
 
-| 维度 | Stage 3（`stage-3-tools-approval`） | `prod-sdk` / `main`（当前分支） |
+| 维度 | 上一阶段（`prod-sdk` / `main`） | `stage-4-session-context`（当前分支） |
 | --- | --- | --- |
-| 协议传输与流式解析 | 手写 `urllib.request` + SSE 事件生成器 | 官方 `openai.OpenAI`（Chat / Responses）与 `anthropic.Anthropic`（`messages.create` / `messages.stream`） |
-| 依赖管理 | 零第三方依赖 | 新增 `pyproject.toml` 与 `requirements.txt`（声明 `openai>=1.60.0`、`anthropic>=0.45.0`） |
-| 可靠性与错误分类 | 固定超时 120s、无重试、透传底层异常 | 支持 `--timeout`、`--max-retries` 透传至官方 SDK，内置 401/403/429/超时/连接错误中文分类（`ApiClientError`） |
-| 用量与延迟统计 | 无统计 | 新增 `Usage`、`SessionUsage`，每轮自动累计请求数、输入/输出/总 Token 与耗时，交互模式新增 `/usage` 查看 |
-| 工具审计日志 | 仅控制台输出 | 新增 `AuditEvent` 与 `JsonlAuditLogger`，支持 `--audit-log <file>` 将每次工具调用（含拒绝）以 JSONL 落盘 |
-| 模型端点配置 | 固定本地默认地址 | 支持 `--base-url` / `--model` 与 `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY`，兼容 Splash、Ollama、LM Studio、vLLM |
-| 保留能力 | 6 个工具、沙箱、`Approver`、`MAX_STEPS = 12` | **全部完整保留**，并保持显式 `__init__`、无 `@dataclass` 魔法与 Java 友好注释 |
+| 会话持久化 | 对话仅驻留内存，进程退出即丢失 | 新增 `SessionStore` 与 `SessionRecord`，每轮成功后原子写入 `<session_dir>/<session_id>.json`（临时文件 + `os.replace`），失败回滚不破坏落盘文件 |
+| 跨进程恢复 | 不支持 | 新增 `--session`、`--session-dir`、`--resume` 与 `/sessions`、`/save`、`/load <id>`；恢复会话时保留历史、用量与压缩计数，并清空 `session_approved_tools` 防止权限跨会话泄漏 |
+| 上下文预算监控 | 仅统计历史调用 Token 累计值 | 新增零依赖确定性估算器 `estimate_tokens()` 与 `ContextStats`，支持 `--max-context-tokens`（默认 `32000`），`/usage` 升级展示会话 ID、估算上下文占用率与压缩次数 |
+| 上下文压缩 | 长对话无自动裁剪机制 | 按真实用户消息边界切分原子轮次（绝不拆散三协议的 `tool_call` 与 `tool_result`），超过 75% 预算自动压缩较早轮次并完整保留最近 2 轮；支持主模型摘要 + 确定性抽取回退及 `/compact` 手动触发 |
+| 保留能力 | 官方 SDK、6 个工具、沙箱、审批、审计、可配置模型 | **全部完整保留**，零新增外部依赖，保持显式 `__init__`/`__repr__`/`__eq__`（无 `@dataclass`）与 Java 对照注释 |
 
 ## 安装依赖与快速开始
 
@@ -33,24 +32,39 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. 离线演示（零 API Key，在临时目录演示只读放行、写入审批、拒绝处理、Token 统计与审计记录）
+# 2. 离线演示（零 API Key：多轮工具与审批 -> 会话落盘 -> 新 Agent 恢复 -> 上下文压缩 -> 用量与审计）
 .venv/bin/python main.py
 
-# 3. 本机 Splash 多轮对话（任选协议，可配置工作目录、审计日志、超时与重试）
-.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --audit-log /tmp/demo-audit.jsonl
-.venv/bin/python main.py --local responses --workspace /tmp/demo-ws --timeout 60 --max-retries 2
-.venv/bin/python main.py --local anthropic --workspace /tmp/demo-ws
+# 3. 本机 Splash 多轮对话（自动持久化会话并开启上下文预算监控）
+.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --session my-task
+.venv/bin/python main.py --local responses --workspace /tmp/demo-ws --max-context-tokens 16000
+.venv/bin/python main.py --local anthropic --workspace /tmp/demo-ws --audit-log /tmp/demo-audit.jsonl
 
-# 4. 单次提问，关闭流式输出
-.venv/bin/python main.py --local chat --no-stream "请调用 runtime_version 查询运行时版本"
+# 4. 恢复上次会话或指定会话继续对话
+.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --resume
+.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --session my-task --resume
 
-# 5. 受控测试目录下跳过交互审批（生产环境慎用）
-.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --auto-approve
+# 5. 自定义会话目录与受控环境自动审批（生产环境慎用 --auto-approve）
+.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --session-dir /tmp/my-sessions --auto-approve
 ```
 
-交互模式支持以下命令：
-- `/usage`：查看当前会话累计的模型请求数、输入/输出/总 Token 与总耗时。
-- `/reset`：清空对话历史、本会话自动允许的工具授权以及用量统计。
+### 新增 CLI 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--session <id>` | 自动生成（如 `20261227-172000-a1b2`） | 指定会话 ID，严格校验 `^[a-zA-Z0-9._-]{1,64}$` 并禁止 `..` 路径穿越 |
+| `--session-dir <dir>` | `<workspace>/.agent/sessions` | 会话 JSON 文件保存目录 |
+| `--resume` | 关闭 | 启动时恢复已有会话（搭配 `--session` 恢复指定会话，否则恢复最近修改会话） |
+| `--max-context-tokens <n>` | `32000` | 上下文窗口 Token 预算上限，估算值达到 `75%` 时自动压缩较早轮次 |
+
+### 交互模式（REPL）命令
+
+- `/usage`：查看当前 `session_id`、累计请求与 Token/延迟统计、上下文估算占用（`~X / Y (Z%)`）以及压缩次数。
+- `/sessions`：按更新时间倒序列出目录中所有已保存会话（当前会话以 `*` 标出）。
+- `/save`：立即将当前会话原子写入磁盘并打印文件路径。
+- `/load <id>`：切换到另一个已保存会话（自动清空本会话工具自动授权 `session_approved_tools`）。
+- `/compact`：立即手动压缩较早轮次（保留最近 2 轮），打印压缩前后消息数与估算 Token 变化。
+- `/reset`：清空对话历史、本会话自动允许的工具授权、用量统计与压缩计数。
 - `/exit` 或 EOF：退出程序。
 
 ## Splash 说明
@@ -69,8 +83,6 @@ pip install -r requirements.txt
 - `--local` 模式**严格隔离云端密钥**：只读取 `LOCAL_API_KEY`（缺省 `"local"`），绝不会读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`。
 - URL 自动规范化：使用 `--local anthropic` 时会自动剥离尾部的 `/v1/messages` 或 `/v1`，让 Anthropic SDK 正确请求 `/v1/messages`；访问 `127.0.0.1`、`localhost` 或 `::1` 时自动绕过系统代理。
 
-### 方式一：命令行参数（推荐快速切换）
-
 ```sh
 # Ollama（默认端口 11434）
 .venv/bin/python main.py --local chat --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b "你好"
@@ -81,29 +93,8 @@ pip install -r requirements.txt
 # vLLM（默认端口 8000）
 .venv/bin/python main.py --local chat --base-url http://127.0.0.1:8000/v1 --model Qwen/Qwen2.5-7B-Instruct "你好"
 
-# Splash（默认即 http://127.0.0.1:18354/v1 与 local/qwen4，也可显式覆盖模型）
-.venv/bin/python main.py --local anthropic --base-url http://127.0.0.1:18354/v1 --model local/qwen4 "你好"
-```
-
-### 方式二：环境变量（适合固定环境或联调测试）
-
-```sh
-# 切换为 Ollama
-export LOCAL_BASE_URL=http://127.0.0.1:11434/v1
-export LOCAL_MODEL=qwen2.5:7b
-# 如本地网关开启了鉴权，可额外设置（否则默认 "local"）
-# export LOCAL_API_KEY=your-local-token
-.venv/bin/python main.py --local chat --workspace /tmp/demo-ws
-
-# 切换为 LM Studio
-LOCAL_BASE_URL=http://127.0.0.1:1234/v1 LOCAL_MODEL=qwen2.5-coder-7b-instruct .venv/bin/python main.py --local chat
-
-# 切换为 vLLM
-LOCAL_BASE_URL=http://127.0.0.1:8000/v1 LOCAL_MODEL=Qwen/Qwen2.5-7B-Instruct .venv/bin/python main.py --local chat
-
-# 恢复默认 Splash（取消 LOCAL_* 变量即可）
-unset LOCAL_BASE_URL LOCAL_MODEL LOCAL_API_KEY
-.venv/bin/python main.py --local chat
+# 或通过环境变量持久化本地模型配置
+LOCAL_BASE_URL=http://127.0.0.1:11434/v1 LOCAL_MODEL=qwen2.5:7b .venv/bin/python main.py --local chat --resume
 ```
 
 ## 工具与安全边界
@@ -121,11 +112,14 @@ unset LOCAL_BASE_URL LOCAL_MODEL LOCAL_API_KEY
 
 ## 从 Java 对照阅读
 
-`main.py` → `agent.py` → `tools.py` → `client.py`
+`main.py` → `agent.py` → `session.py` → `tools.py` → `client.py`
 
-- `client.py` 对应 Java 使用官方 OpenAI / Anthropic Java SDK 的客户端适配层：不再手写 SSE 状态机，而是直接复用 `OpenAI.chat.completions.create`、`OpenAI.responses.create` 与 `Anthropic.messages.stream`。
-- `Usage`、`SessionUsage`、`AuditEvent`、`Call`、`Reply`、`Client` 均使用显式 `__init__` / `__repr__` / `__eq__`，便于从 Java POJO 视角直接对照。
-- `JsonlAuditLogger` 实现了 `__call__(self, event)`（类似 Java 的 `Consumer<AuditEvent>`），每次工具调用（无论放行、报错还是被用户拒绝）都会追加一行 JSON 到 `--audit-log` 文件。
+- **`session.py`**：对应 Java 的 `SessionRepository` + `ContextCompactor`：
+  - `SessionRecord`、`SessionSummary`、`CompactionResult`、`ContextStats` 均采用显式 `__init__` / `__repr__` / `__eq__` 与 `to_dict()` / `from_dict()`（类似 Java POJO + Jackson 序列化），不使用 `@dataclass` 魔法。
+  - `SessionStore.save()` 采用同目录临时文件 + `fsync` + `os.replace()` 原子替换（类似 Java `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`），保证异常中断不会损坏会话文件。
+  - `group_history_turns()` 与 `compact_history()` 按真实用户文本消息切分轮次（刻意排除 Anthropic 的 `tool_result` 列表和 Responses 的 `function_call_output`），保证任何协议的工具调用与结果成对保留。
+- **`agent.py`**：`Agent.send()` 采用事务式提交——先在 `pending` 副本上完成自动压缩与多步工具循环，只有整轮成功后才提交 `history`、`usage`、`compactions` 并落盘，任何失败均完整回滚。
+- **`client.py`**：基于官方 OpenAI / Anthropic Python SDK 封装三种协议、重试、超时、Token 采集与错误分类。
 
 ## 其他云端模型服务
 
@@ -140,11 +134,11 @@ unset LOCAL_BASE_URL LOCAL_MODEL LOCAL_API_KEY
 ## 测试
 
 ```sh
-# 零密钥单元测试 + 本地回环 HTTP 真实官方 SDK 端到端测试
+# 零密钥单元测试 + 本地回环 HTTP 官方 SDK 端到端测试 + Stage 4 会话与压缩测试
 .venv/bin/python -m unittest -v
 
 # 联调本机 Splash（或通过 LOCAL_BASE_URL / LOCAL_MODEL 指定的兼容本地服务）
 SPLASH_TEST=1 .venv/bin/python -m unittest -v
 ```
 
-离线测试包含本地 `ThreadingHTTPServer` 模拟端点，无需外部网络或 API Key 即可真实走通官方 `openai`（Chat / Responses）和 `anthropic`（Messages）SDK 的流式、非流式、工具调用、Token 统计与错误分类，同时覆盖配置优先级、云端密钥隔离、URL 规范化、回环代理绕过以及全部 Stage 3 工具、沙箱、审批与 JSONL 审计测试。
+测试套件包含 `test_agent.py`（全部 Stage 3 + `prod-sdk` 协议/工具/沙箱/审批/审计/配置测试）与 `test_session.py`（Stage 4 会话持久化、原子写、路径穿越防护、跨实例恢复、失败回滚、Token 估算、三协议轮次边界压缩与自动/手动压缩测试）。

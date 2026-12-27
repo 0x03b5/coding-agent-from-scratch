@@ -1,12 +1,28 @@
-"""一次 send 是一轮用户对话；一次推理可以要求执行多个工具，并记录 Token 用量与工具审计日志。"""
+"""一次 send 是一轮用户对话；支持工具审批、审计日志、会话持久化与上下文自动压缩。"""
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+import copy
 import json
 from pathlib import Path
 import time
 from typing import Any
 
+from session import (
+    CompactionResult,
+    ContextStats,
+    DEFAULT_COMPACT_TRIGGER_RATIO,
+    DEFAULT_KEEP_RECENT_TURNS,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    SESSION_SCHEMA_VERSION,
+    SessionRecord,
+    SessionStore,
+    compact_history,
+    estimate_tokens,
+    generate_session_id,
+    group_history_turns,
+    utc_now_iso,
+    validate_session_id,
+)
 from tools import (
     ApprovalRequest,
     DECISION_ALLOW_ONCE,
@@ -96,6 +112,25 @@ class SessionUsage:
             f"输出 {self.output_tokens} tokens | "
             f"合计 {self.total_tokens} tokens | "
             f"总耗时 {self.total_latency_ms} ms"
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "requests": self.requests,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "total_latency_ms": self.total_latency_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SessionUsage":
+        return cls(
+            requests=int(data.get("requests", 0)),
+            input_tokens=int(data.get("input_tokens", 0)),
+            output_tokens=int(data.get("output_tokens", 0)),
+            total_tokens=int(data.get("total_tokens", 0)),
+            total_latency_ms=int(data.get("total_latency_ms", 0)),
         )
 
     def __repr__(self) -> str:
@@ -239,10 +274,6 @@ Approver = Callable[[ApprovalRequest], str]
 AuditLogger = Callable[[AuditEvent], None]
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 class Agent:
     def __init__(
         self,
@@ -251,15 +282,36 @@ class Agent:
         workspace_root: str | Path = ".",
         approver: Approver | None = None,
         audit_logger: AuditLogger | None = None,
+        model: str = "",
+        session_id: str | None = None,
+        session_store: SessionStore | None = None,
+        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+        compact_trigger_ratio: float = DEFAULT_COMPACT_TRIGGER_RATIO,
+        keep_recent_turns: int = DEFAULT_KEEP_RECENT_TURNS,
     ) -> None:
+        if max_context_tokens <= 0:
+            raise ValueError("max_context_tokens 必须大于 0")
+        if not (0 < compact_trigger_ratio <= 1.0):
+            raise ValueError("compact_trigger_ratio 必须在 (0, 1] 范围内")
+        if keep_recent_turns < 1:
+            raise ValueError("keep_recent_turns 必须大于等于 1")
         self.protocol = protocol
         self.complete = complete
         self.workspace_root = resolve_workspace_root(workspace_root)
         # fail-closed：未提供 approver 时，所有非 read_only 工具都会被自动拒绝。
         self.approver = approver
         self.audit_logger = audit_logger
+        self.model = model
+        self.session_store = session_store
+        self.session_id = validate_session_id(session_id) if session_id else generate_session_id()
+        self.created_at = utc_now_iso()
+        self.updated_at = self.created_at
+        self.max_context_tokens = max_context_tokens
+        self.compact_trigger_ratio = compact_trigger_ratio
+        self.keep_recent_turns = keep_recent_turns
+        self.compactions = 0
         self.history: list[dict[str, Any]] = []
-        # 记录本会话用户选择“本会话自动允许”的工具名，reset() 时清空。
+        # 记录本会话用户选择“本会话自动允许”的工具名，reset() / load_session() 时清空。
         self.session_approved_tools: set[str] = set()
         # 统计本会话的模型请求次数、Token 用量与累计耗时，reset() 时清零。
         self.usage = SessionUsage()
@@ -268,6 +320,104 @@ class Agent:
         self.history.clear()
         self.session_approved_tools.clear()
         self.usage.reset()
+        self.compactions = 0
+        self.updated_at = utc_now_iso()
+
+    def context_stats(self) -> ContextStats:
+        tokens = estimate_tokens(self.history)
+        turns = len(group_history_turns(self.history))
+        ratio = tokens / self.max_context_tokens if self.max_context_tokens > 0 else 0.0
+        return ContextStats(
+            messages=len(self.history),
+            turns=turns,
+            estimated_tokens=tokens,
+            max_context_tokens=self.max_context_tokens,
+            usage_ratio=ratio,
+            compactions=self.compactions,
+        )
+
+    def to_session_record(self) -> SessionRecord:
+        return SessionRecord(
+            version=SESSION_SCHEMA_VERSION,
+            session_id=self.session_id,
+            protocol=self.protocol,
+            model=self.model,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            history=self.history,
+            usage=self.usage.to_dict(),
+            compactions=self.compactions,
+        )
+
+    def save_session(self) -> Path:
+        if self.session_store is None:
+            raise RuntimeError("当前未配置 SessionStore，无法保存会话")
+        self.updated_at = utc_now_iso()
+        return self.session_store.save(self.to_session_record())
+
+    def load_session_record(self, record: SessionRecord) -> None:
+        if record.protocol and record.protocol != self.protocol:
+            raise ValueError(
+                f"会话协议不匹配：当前协议为 {self.protocol}，但会话 {record.session_id} 为 {record.protocol}"
+            )
+        self.session_id = record.session_id
+        self.created_at = record.created_at or utc_now_iso()
+        self.updated_at = record.updated_at or self.created_at
+        if record.model and not self.model:
+            self.model = record.model
+        self.history = copy.deepcopy(record.history)
+        self.usage = SessionUsage.from_dict(record.usage)
+        self.compactions = record.compactions
+        # 安全要求：切换或恢复会话时清空本会话自动允许的工具授权，防止权限跨会话泄漏。
+        self.session_approved_tools.clear()
+
+    def load_session(self, session_id: str) -> SessionRecord:
+        if self.session_store is None:
+            raise RuntimeError("当前未配置 SessionStore，无法加载会话")
+        record = self.session_store.load(session_id)
+        self.load_session_record(record)
+        return record
+
+    def resume_latest(self) -> SessionRecord | None:
+        if self.session_store is None:
+            raise RuntimeError("当前未配置 SessionStore，无法恢复会话")
+        record = self.session_store.find_latest()
+        if record is None:
+            return None
+        self.load_session_record(record)
+        return record
+
+    def _run_compaction(
+        self,
+        target_history: list[dict[str, Any]],
+        keep_recent_turns: int,
+    ) -> tuple[list[dict[str, Any]], CompactionResult, list[tuple[Usage, int]]]:
+        summary_usage: list[tuple[Usage, int]] = []
+
+        def tracked_complete(summary_hist: list[dict[str, Any]], on_text: TextCallback | None) -> Reply:
+            reply = self.complete(summary_hist, on_text)
+            summary_usage.append((reply.usage, reply.duration_ms))
+            return reply
+
+        new_history, result = compact_history(
+            target_history,
+            tracked_complete,
+            keep_recent_turns=keep_recent_turns,
+        )
+        return new_history, result, summary_usage
+
+    def compact(self, keep_recent_turns: int | None = None) -> CompactionResult:
+        keep = self.keep_recent_turns if keep_recent_turns is None else keep_recent_turns
+        new_history, result, summary_usage = self._run_compaction(self.history, keep)
+        if result.compacted:
+            self.history = new_history
+            self.compactions += 1
+            for usage_item, duration_ms in summary_usage:
+                self.usage.record(usage_item, duration_ms)
+            self.updated_at = utc_now_iso()
+            if self.session_store is not None:
+                self.session_store.save(self.to_session_record())
+        return result
 
     def _emit_audit(
         self,
@@ -282,7 +432,7 @@ class Agent:
             return
         duration_ms = int((time.monotonic() - started_at) * 1000)
         event = AuditEvent(
-            timestamp=_utc_now_iso(),
+            timestamp=utc_now_iso(),
             tool_name=tool_name,
             risk=risk,
             decision=decision,
@@ -343,17 +493,36 @@ class Agent:
     def send(self, question: str, on_text: TextCallback | None = None) -> str:
         if not question.strip():
             raise ValueError("问题不能为空")
-        pending = self.history.copy()
+        pending = copy.deepcopy(self.history)
         pending.append({"role": "user", "content": question})
+
+        auto_compacted = False
+        pending_usage: list[tuple[Usage, int]] = []
+        threshold = int(self.max_context_tokens * self.compact_trigger_ratio)
+        if estimate_tokens(pending) >= threshold and len(group_history_turns(pending)) > self.keep_recent_turns:
+            compacted_history, comp_result, comp_usage = self._run_compaction(pending, self.keep_recent_turns)
+            if comp_result.compacted:
+                pending = compacted_history
+                auto_compacted = True
+                pending_usage.extend(comp_usage)
+
         for step in range(MAX_STEPS):
             # complete 对应 Java 的 LlmClient.chat，on_text 对应 Consumer<String>。
             reply = self.complete(pending, on_text)
-            self.usage.record(reply.usage, reply.duration_ms)
+            pending_usage.append((reply.usage, reply.duration_ms))
             pending.extend(reply.items)
             if not reply.calls:
                 if not reply.text.strip():
                     raise ValueError("模型回复为空")
-                self.history = pending  # 成功后才提交本轮历史
+                # 事务式提交：只有整轮成功后才提交历史、用量、压缩计数并落盘，失败时全部回滚。
+                self.history = pending
+                for usage_item, duration_ms in pending_usage:
+                    self.usage.record(usage_item, duration_ms)
+                if auto_compacted:
+                    self.compactions += 1
+                self.updated_at = utc_now_iso()
+                if self.session_store is not None:
+                    self.session_store.save(self.to_session_record())
                 return reply.text
             if step == MAX_STEPS - 1:
                 break
