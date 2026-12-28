@@ -2,7 +2,7 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`stage-6-mcp-subagent` / `main`（第六阶段：MCP 客户端、SubAgent 委派与有界并发任务调度）**
+**当前分支：`stage-7-acp-server` / `main`（第七阶段：标准 ACP Server，接入 T3 Code / Zed 等外部客户端）**
 
 ## 分支学习路径（由浅入深）
 
@@ -13,24 +13,31 @@
 3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
 4. **`stage-4-session-context`**：改用各语言官方 OpenAI / Anthropic SDK（补齐重试、超时、本地模型配置化、`/usage` 用量统计与 JSONL 工具审计日志），并新增 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
 5. **`stage-5-events-hooks`**：新增类型化生命周期事件总线（`EventBus`）、前置/后置 Hook 拦截管线（代码级 + `.agent/hooks.json` 外部脚本 Hook）与插件机制（`PluginManager` + `safety-guard` / `secret-redactor` / `console-tracer`）。
-6. **`stage-6-mcp-subagent` / `main`**（当前分支）：新增标准 **MCP（Model Context Protocol）`stdio` JSON-RPC 2.0 客户端**（动态发现外部 MCP 工具并统一纳入 Hook/审批/审计管线）、**上下文隔离的 SubAgent 委派（`delegate_task`）** 与 **有界并发任务调度器（`run_parallel_tasks`）**。
+6. **`stage-6-mcp-subagent`**：新增标准 MCP（Model Context Protocol）`stdio` JSON-RPC 2.0 客户端（动态发现外部 MCP 工具并统一纳入 Hook/审批/审计管线）、上下文隔离的 SubAgent 委派（`delegate_task`）与有界并发任务调度器（`run_parallel_tasks`）。
+7. **`stage-7-acp-server` / `main`**（当前分支）：实现标准 **ACP（Agent Client Protocol）v1 `stdio` JSON-RPC 2.0 Server**（`--acp` 模式），把你亲手实现的四语言 Coding Agent 真正变成可接入 **T3 Code / Zed / JetBrains** 等宿主客户端的独立 Agent 引擎！
 
-## 与上一阶段（`stage-5-events-hooks`）的区别与强化点
+## 与上一阶段（`stage-6-mcp-subagent`）的区别与强化点
 
-在第五阶段建立事件总线、插件与 Hook 扩展点之后，本分支进一步补齐现代 Coding Agent 的**外部工具生态接入**与**多 Agent 并发编排**能力：
+前六个阶段已经造好了一台能力完备的 Coding Agent 引擎，但交互入口仍停留在本地终端 REPL。本分支补齐最后一块拼图——**通过标准 ACP 协议把引擎对外暴露给现代 IDE 与外部客户端**：
 
-- **MCP `stdio` JSON-RPC 2.0 客户端（`.agent/mcp.json` / `--mcp-config`）**：
-  - 零新增重型框架依赖，直接实现标准 MCP `stdio` 握手与调用（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），支持超时控制与退出时优雅关闭子进程。
-  - 自动发现并按 **`mcp__<server>__<tool>`** 命名空间动态注册到 `PluginManager`，无缝下发给 OpenAI Chat / Responses / Anthropic 三种协议。
-  - 默认按 `exec` 高风险要求审批（若 MCP 工具声明 `annotations.readOnlyHint = true` 则按 `read_only` 自动放行），并完整经过 `before_tool` / `after_tool`（含密钥脱敏）、`EventBus` 与 JSONL 审计日志。
-- **上下文隔离的 SubAgent 委派（`delegate_task`）**：
-  - 每个子 Agent 拥有独立干净的会话上下文、角色化系统提示（`research` / `reviewer` / `implementer`）与有界步数上限（默认 6 步、上限 8 步），避免中间过程污染主 Agent 上下文窗口。
-  - **默认只读 + 递归深度保护**：`allow_write=false` 时仅开放只读工具（`runtime_version` / `list_files` / `read_file`）；`allow_write=true` 时继承主会话审批器；子 Agent 绝不注入 `delegate_task` / `run_parallel_tasks`，防止无限递归派生。
-  - 子 Agent 消耗的 Token 自动汇总至主会话 `/usage`，并在共享 `EventBus` 上发布 `subagent_start` / `subagent_end` 事件。
-- **有界并发任务调度器（`TaskScheduler` + `run_parallel_tasks`）**：
-  - Java 25 虚拟线程 + `Semaphore`、Go `WaitGroup` + 信号量通道、TypeScript 有界异步工作池、Python `ThreadPoolExecutor`，统一通过 `--max-concurrency <n>`（默认 3，上限 5）控制并发度。
-  - 严格保持结果顺序与输入一致、单任务失败隔离（不中断兄弟任务），并记录任务历史供 `/tasks` 查看。
-- **新增 CLI 参数与 REPL 命令**：新增 `--mcp-config <file>`、`--max-concurrency <n>` 以及 `/mcp`、`/tasks` 命令；离线演示自动拉起本地 Mock MCP 服务并并发调度 2 个只读 SubAgent。
+- **双向 `stdio` JSON-RPC 2.0 ACP Server（`--acp`）**：
+  - 读循环与执行线程解耦（`session/prompt` 异步/并发运行，读循环永不阻塞），`stdout` 严格只输出单行 JSON-RPC 2.0 帧，所有诊断日志统一走 `stderr`。
+  - 完整实现 ACP v1 核心方法：`initialize`（协议版本协商与能力声明）、`session/new`（创建隔离会话与 MCP 绑定）、`session/list`（列举持久化会话）、`session/load`（恢复历史并按 ACP 规范回放 `user_message_chunk` / `agent_message_chunk`）、`session/prompt`、`session/cancel`（实时中断进行中的审批或推理并返回 `stopReason: "cancelled"`）、`session/close`。
+- **实时流式 `session/update` 推送**：
+  - 模型流式文本实时推送 `agent_message_chunk`；结合第五阶段 `EventBus` 的 `tool_before` / `tool_after` 自动推送 `tool_call`（`pending`）与 `tool_call_update`（`completed` / `failed`），让宿主 UI 实时渲染工具卡片与输出。
+- **权限审批桥接至 ACP `session/request_permission`**：
+  - 将第三阶段的 `ToolApprover` 透明桥接为 Agent → Client 反向 JSON-RPC 请求，提供 `allow_once` / `allow_always` / `reject_once` 三个标准选项，严格 fail-closed（未知 `optionId`、`cancelled` 或超时一律拒绝）。
+- **轮次级安全取消（`session/cancel`）**：
+  - 在四语言 `Agent` 循环中新增取消信号检查，收到 `session/cancel` 时立即唤醒阻塞中的权限等待并安全回滚未提交内存状态，绝不损坏磁盘上的已保存会话。
+- **开箱接入外部客户端（T3 Code / Zed）**：
+  ```sh
+  # 以任意语言启动 ACP Server（示例对接本机 Splash，也可通过 --base-url/--model 或云端环境变量切换）
+  cd java-agent   && mvn -q compile exec:java -Dexec.args="--acp --local chat"
+  cd go-agent     && go run . --acp --local chat
+  cd ts-agent     && node main.ts --acp --local chat
+  cd python-agent && .venv/bin/python main.py --acp --local chat
+  ```
+- **零密钥 ACP 端到端闭环验证**：无参离线演示新增进程内管道 ACP 回环演示；四语言均新增覆盖握手、流式更新、双向权限审批、跨重启 `session/list` + `session/load`、实时 `session/cancel` 与错误码（`-32601` / `-32700`）的完整单测。
 
 ## 核心能力
 
@@ -166,6 +173,7 @@ cd ts-agent && node main.ts --local chat
 
 常用参数与交互命令：
 
+- `--acp`：以标准 ACP（Agent Client Protocol）v1 `stdio` JSON-RPC 2.0 Server 模式运行，供 T3 Code / Zed / JetBrains 等宿主接入
 - `--mcp-config <文件>`：加载 MCP `stdio` 服务配置 JSON（未指定时若 `<workspace>/.agent/mcp.json` 存在则自动加载）
 - `--max-concurrency <n>`：并发 SubAgent 最大并行数（默认 `3`，上限 `5`）
 - `--hooks <文件>`：加载外部声明式 Shell Hook 配置 JSON（未指定时若 `<workspace>/.agent/hooks.json` 存在则自动加载）
@@ -248,8 +256,8 @@ coding-agent-from-scratch/
 - [x] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
 - [x] **第四阶段**：Session 持久化、上下文压缩与 Token 预算监控（`stage-4-session-context`）
 - [x] **第五阶段**：事件总线、插件机制与 Hook（`stage-5-events-hooks`）
-- [x] **第六阶段**：MCP、SubAgent 与任务调度（当前分支 `stage-6-mcp-subagent` / `main`）
-- [ ] **第七阶段**：实现 ACP Server，接入外部 Coding Agent 客户端
+- [x] **第六阶段**：MCP、SubAgent 与任务调度（`stage-6-mcp-subagent`）
+- [x] **第七阶段**：实现 ACP Server，接入外部 Coding Agent 客户端（当前分支 `stage-7-acp-server` / `main`）
 
 ## 安全说明
 
