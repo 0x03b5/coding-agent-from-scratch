@@ -8,6 +8,8 @@ export type AgentEventType =
   | 'tool_before'
   | 'tool_after'
   | 'compaction'
+  | 'subagent_start'
+  | 'subagent_end'
   | 'turn_end';
 
 export type AgentEvent = {
@@ -168,6 +170,41 @@ export function formatAgentEvent(event: AgentEvent): string {
       }
       if (typeof data.beforeMessages === 'number' && typeof data.afterMessages === 'number') {
         details.push(`messages=${data.beforeMessages}->${data.afterMessages}`);
+      }
+      break;
+    case 'subagent_start':
+      if (typeof data.taskId === 'string') {
+        details.push(`taskId=${data.taskId}`);
+      }
+      if (typeof data.role === 'string') {
+        details.push(`role=${data.role}`);
+      }
+      if (typeof data.allowWrite === 'boolean') {
+        details.push(`allowWrite=${String(data.allowWrite)}`);
+      }
+      if (typeof data.task === 'string') {
+        const preview = data.task.replace(/\s+/g, ' ').slice(0, 48);
+        details.push(`task="${preview}"`);
+      }
+      break;
+    case 'subagent_end':
+      if (typeof data.taskId === 'string') {
+        details.push(`taskId=${data.taskId}`);
+      }
+      if (typeof data.role === 'string') {
+        details.push(`role=${data.role}`);
+      }
+      if (typeof data.success === 'boolean') {
+        details.push(`success=${String(data.success)}`);
+      }
+      if (typeof data.durationMs === 'number') {
+        details.push(`duration=${data.durationMs}ms`);
+      }
+      if (typeof data.totalTokens === 'number') {
+        details.push(`tokens=${data.totalTokens}`);
+      }
+      if (typeof data.error === 'string' && data.error.length > 0) {
+        details.push(`error="${data.error}"`);
       }
       break;
     case 'turn_end':

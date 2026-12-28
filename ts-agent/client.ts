@@ -31,6 +31,7 @@ export type ClientConfig = {
   baseURL?: string;
   apiKey?: string;
   model?: string;
+  systemPrompt?: string;
   extraTools?: readonly ToolDefinition[];
   getTools?: () => readonly ToolDefinition[];
 };
@@ -249,11 +250,12 @@ async function completeChat(
   history: readonly Item[],
   forceTool: boolean,
   definitions: readonly ToolDefinition[],
+  systemPrompt: string,
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
   const messages = [
-    { role: 'system', content: system },
+    { role: 'system', content: systemPrompt },
     ...history,
   ] as unknown as ChatCompletionMessageParam[];
   const tools = buildChatTools(definitions);
@@ -365,6 +367,7 @@ async function completeResponses(
   history: readonly Item[],
   forceTool: boolean,
   definitions: readonly ToolDefinition[],
+  systemPrompt: string,
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
@@ -378,7 +381,7 @@ async function completeResponses(
     const response = await openai.responses.create({
       model,
       input,
-      instructions: system,
+      instructions: systemPrompt,
       store: false,
       include: ['reasoning.encrypted_content'],
       tools,
@@ -390,7 +393,7 @@ async function completeResponses(
   const stream = await openai.responses.create({
     model,
     input,
-    instructions: system,
+    instructions: systemPrompt,
     store: false,
     include: ['reasoning.encrypted_content'],
     tools,
@@ -429,6 +432,7 @@ async function completeAnthropic(
   history: readonly Item[],
   forceTool: boolean,
   definitions: readonly ToolDefinition[],
+  systemPrompt: string,
   emit?: Emit,
 ): Promise<Reply> {
   const startedAt = Date.now();
@@ -439,7 +443,7 @@ async function completeAnthropic(
   if (!emit) {
     const message = await anthropic.messages.create({
       model,
-      system,
+      system: systemPrompt,
       max_tokens: 2048,
       messages,
       tools,
@@ -451,7 +455,7 @@ async function completeAnthropic(
   // Anthropic SDK 的 messages.stream 会自动组装内容块，finalMessage() 返回完整 Message。
   const stream = anthropic.messages.stream({
     model,
-    system,
+    system: systemPrompt,
     max_tokens: 2048,
     messages,
     tools,
@@ -582,6 +586,7 @@ export function resolveClientConfig(
 
 export function client(protocol: Protocol, config: ClientConfig = {}): Complete {
   const resolved = resolveClientConfig(protocol, config);
+  const systemPrompt = config.systemPrompt ?? system;
   // 支持通过插件动态追加自定义工具，并透传至全部三种协议。
   const resolveTools = (): readonly ToolDefinition[] => {
     if (config.getTools) {
@@ -608,6 +613,7 @@ export function client(protocol: Protocol, config: ClientConfig = {}): Complete 
           history,
           shouldForceTool(resolved.requireTool, history),
           resolveTools(),
+          systemPrompt,
           emit,
         );
       } catch (error) {
@@ -628,9 +634,25 @@ export function client(protocol: Protocol, config: ClientConfig = {}): Complete 
     const definitions = resolveTools();
     try {
       if (resolved.protocol === 'chat') {
-        return await completeChat(openai, resolved.model, history, forceTool, definitions, emit);
+        return await completeChat(
+          openai,
+          resolved.model,
+          history,
+          forceTool,
+          definitions,
+          systemPrompt,
+          emit,
+        );
       }
-      return await completeResponses(openai, resolved.model, history, forceTool, definitions, emit);
+      return await completeResponses(
+        openai,
+        resolved.model,
+        history,
+        forceTool,
+        definitions,
+        systemPrompt,
+        emit,
+      );
     } catch (error) {
       rethrowApiError(error);
     }

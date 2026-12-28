@@ -1,4 +1,4 @@
-import { access, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
@@ -9,7 +9,6 @@ import {
   type ApprovalDecision,
   type ApprovalRequest,
   type Approver,
-  type AuditEvent,
   type Complete,
   type Emit,
   type Protocol,
@@ -30,6 +29,12 @@ import {
 import { formatAgentEvent, type AgentEvent } from './events.ts';
 import { loadWorkspaceShellHooks } from './hooks.ts';
 import {
+  loadWorkspaceMcpConfig,
+  McpManager,
+  type McpRegisteredToolInfo,
+  type McpServerSummary,
+} from './mcp.ts';
+import {
   createConsoleTracerPlugin,
   createSafetyGuardPlugin,
   createSecretRedactorPlugin,
@@ -37,6 +42,15 @@ import {
   type LoadedPluginInfo,
 } from './plugins.ts';
 import { SessionStore, validateSessionId } from './session.ts';
+import {
+  createSubAgentPlugin,
+  DEFAULT_MAX_CONCURRENCY,
+  MAX_CONCURRENCY_LIMIT,
+  SubAgentRunner,
+  TaskScheduler,
+  type SubAgentCompleteFactory,
+  type TaskRecord,
+} from './subagent.ts';
 
 export type CliOptions = {
   help: boolean;
@@ -48,6 +62,8 @@ export type CliOptions = {
   traceEvents: boolean;
   noDefaultPlugins: boolean;
   hooksPath?: string;
+  mcpConfigPath?: string;
+  maxConcurrency: number;
   baseURL?: string;
   model?: string;
   sessionId?: string;
@@ -63,9 +79,9 @@ export type CliOptions = {
 export const HELP_TEXT =
   'node main.ts [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] ' +
   '[--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] ' +
-  '[--max-context-tokens <n>] [--hooks <file>] [--trace-events] [--no-default-plugins] ' +
-  '[--auto-approve] [--timeout <seconds>] [--max-retries <n>] ' +
-  '[--audit-log <file>] [--no-stream] [--interactive] [问题]';
+  '[--max-context-tokens <n>] [--hooks <file>] [--mcp-config <file>] [--max-concurrency <n>] ' +
+  '[--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <seconds>] ' +
+  '[--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]';
 
 // 类型守卫（Type Guard）：校验通过后，TypeScript 会自动把 value 缩窄为 Protocol。
 function isProtocol(value: string): value is Protocol {
@@ -137,6 +153,62 @@ function formatEventLines(events: readonly AgentEvent[]): string[] {
   return events.map((event) => `${event.timestamp} ${formatAgentEvent(event)}`);
 }
 
+function formatMcpLines(
+  servers: readonly McpServerSummary[],
+  tools: readonly McpRegisteredToolInfo[],
+  loadedPath?: string,
+): string[] {
+  const lines: string[] = [];
+  if (loadedPath) {
+    lines.push(`MCP 配置: ${loadedPath}`);
+  }
+  if (servers.length === 0) {
+    lines.push('暂无已连接的 MCP 服务器。');
+    return lines;
+  }
+  lines.push(`已连接 MCP 服务器（${servers.length} 台）：`);
+  for (const server of servers) {
+    const status = server.connected ? 'connected' : 'disconnected';
+    const info = server.serverName
+      ? ` (${server.serverName}${server.serverVersion ? '@' + server.serverVersion : ''})`
+      : '';
+    lines.push(
+      `- ${server.name}${info} [${status}] 命令: ${server.command} | 工具数: ${server.toolCount}`,
+    );
+  }
+  if (tools.length > 0) {
+    lines.push(`已发现 MCP 工具（${tools.length} 个）：`);
+    for (const tool of tools) {
+      const desc = tool.description ? ` - ${tool.description}` : '';
+      lines.push(`  - ${tool.namespacedName} [risk=${tool.risk}]${desc}`);
+    }
+  }
+  return lines;
+}
+
+function formatTaskLines(records: readonly TaskRecord[]): string[] {
+  if (records.length === 0) {
+    return ['暂无 SubAgent 任务运行记录。'];
+  }
+  return records.map((record) => {
+    const mode = record.allowWrite ? 'write' : 'read-only';
+    const preview = record.task.replace(/\s+/g, ' ').slice(0, 48);
+    const err = record.error ? ` | error="${record.error}"` : '';
+    return (
+      `- ${record.taskId} [${record.status}] role=${record.role} mode=${mode} ` +
+      `duration=${record.durationMs}ms tokens=${record.totalTokens} task="${preview}"${err}`
+    );
+  });
+}
+
+function parseMaxConcurrency(raw: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_CONCURRENCY_LIMIT) {
+    throw new Error(`--max-concurrency 必须是 1 到 ${MAX_CONCURRENCY_LIMIT} 之间的整数`);
+  }
+  return value;
+}
+
 function parsePositiveSeconds(raw: string): number {
   const value = Number(raw);
   if (!Number.isFinite(value) || value <= 0) {
@@ -184,6 +256,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
       resume: false,
       traceEvents: false,
       noDefaultPlugins: false,
+      maxConcurrency: DEFAULT_MAX_CONCURRENCY,
       maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
       workspace: '.',
       timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -200,6 +273,8 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
   let traceEvents = false;
   let noDefaultPlugins = false;
   let hooksPath: string | undefined;
+  let mcpConfigPath: string | undefined;
+  let maxConcurrency = DEFAULT_MAX_CONCURRENCY;
   let baseURL: string | undefined;
   let model: string | undefined;
   let sessionId: string | undefined;
@@ -243,6 +318,28 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
         throw new Error('--hooks 需要提供配置文件路径');
       }
       hooksPath = value;
+    } else if (arg === '--mcp-config') {
+      const next = args[i + 1]?.trim();
+      if (!next || next.startsWith('--')) {
+        throw new Error('--mcp-config 需要提供配置文件路径');
+      }
+      mcpConfigPath = next;
+      i++;
+    } else if (arg.startsWith('--mcp-config=')) {
+      const value = arg.slice('--mcp-config='.length).trim();
+      if (!value) {
+        throw new Error('--mcp-config 需要提供配置文件路径');
+      }
+      mcpConfigPath = value;
+    } else if (arg === '--max-concurrency') {
+      const next = args[i + 1];
+      if (!next) {
+        throw new Error(`--max-concurrency 需要提供 1 到 ${MAX_CONCURRENCY_LIMIT} 之间的整数`);
+      }
+      maxConcurrency = parseMaxConcurrency(next);
+      i++;
+    } else if (arg.startsWith('--max-concurrency=')) {
+      maxConcurrency = parseMaxConcurrency(arg.slice('--max-concurrency='.length));
     } else if (arg === '--session') {
       const next = args[i + 1]?.trim();
       if (!next || next.startsWith('--')) {
@@ -366,6 +463,8 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
     traceEvents,
     noDefaultPlugins,
     hooksPath,
+    mcpConfigPath,
+    maxConcurrency,
     baseURL,
     model,
     sessionId,
@@ -379,190 +478,230 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
   };
 }
 
-// 离线演示：演练 Stage 5 插件/Hook/事件总线（密钥脱敏 + 安全护栏拦截）与 Stage 4 会话保存/恢复/压缩。
+// 离线演示：演练 Stage 6 MCP（真实 Node.js stdio JSON-RPC 2.0 模拟服务器）+ 并发只读 SubAgent 调度，
+// 同时保持 Stage 5 密钥脱敏、事件总线与 Stage 4 用量汇总。
 async function runOfflineDemo(): Promise<void> {
   const demoDir = await mkdtemp(path.join(os.tmpdir(), 'ts-agent-demo-'));
-  const sessionDir = path.join(demoDir, '.agent', 'sessions');
-  const auditPath = path.join(demoDir, 'audit.jsonl');
+  const agentMetaDir = path.join(demoDir, '.agent');
+  const mockServerPath = path.join(agentMetaDir, 'mock-mcp-server.mjs');
+  const mcpManager = new McpManager(demoDir);
+
   try {
+    await mkdir(agentMetaDir, { recursive: true });
     await writeFile(
       path.join(demoDir, 'notes.txt'),
-      'Stage 5 events & hooks demo\nAPI_TOKEN=sk-demo-1234567890abcdef\n',
+      'Stage 6 MCP + SubAgent offline demo\nAPI_TOKEN=sk-demo-1234567890abcdef\n',
       'utf8',
     );
+    await writeFile(
+      path.join(demoDir, 'app.ts'),
+      'export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n',
+      'utf8',
+    );
+
+    const mockMcpScript = [
+      "import readline from 'node:readline';",
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  const trimmed = line.trim();',
+      '  if (!trimmed) return;',
+      '  let msg;',
+      '  try { msg = JSON.parse(trimmed); } catch { return; }',
+      '  if (typeof msg.id !== "number") return;',
+      '  const reply = (result) => {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
+      '  };',
+      '  if (msg.method === "initialize") {',
+      '    reply({',
+      '      protocolVersion: "2024-11-05",',
+      '      capabilities: { tools: {} },',
+      '      serverInfo: { name: "demo-stdio-mcp", version: "0.6.0" },',
+      '    });',
+      '  } else if (msg.method === "tools/list") {',
+      '    reply({',
+      '      tools: [{',
+      '        name: "word_count",',
+      '        description: "统计文本词数与行数",',
+      '        annotations: { readOnlyHint: true },',
+      '        inputSchema: {',
+      '          type: "object",',
+      '          required: ["text"],',
+      '          additionalProperties: false,',
+      '          properties: { text: { type: "string", description: "待统计文本" } },',
+      '        },',
+      '      }],',
+      '    });',
+      '  } else if (msg.method === "tools/call" && msg.params?.name === "word_count") {',
+      '    const text = String(msg.params?.arguments?.text ?? "");',
+      '    const words = text.trim() ? text.trim().split(/\\s+/).length : 0;',
+      '    const lines = text ? text.split(/\\r?\\n/).length : 0;',
+      '    reply({ content: [{ type: "text", text: `words=${words}, lines=${lines}` }], isError: false });',
+      '  } else {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } }) + "\\n");',
+      '  }',
+      '});',
+      '',
+    ].join('\n');
+    await writeFile(mockServerPath, mockMcpScript, 'utf8');
 
     const pluginManager = new PluginManager();
     pluginManager.register(createSafetyGuardPlugin());
     pluginManager.register(createSecretRedactorPlugin());
 
-    const demoApprover: Approver = (request) => {
-      const badge = riskBadge(request.risk);
-      if (request.toolName === 'write_file') {
-        console.log(`  [演示审批] ${badge} ${request.toolName} · ${request.summary} -> 允许`);
-        return 'allow_once';
-      }
-      console.log(`  [演示审批] ${badge} ${request.toolName} · ${request.summary} -> 拒绝`);
-      return 'deny';
-    };
+    // 启动临时 Node.js Mock MCP stdio 服务器并自动发现注册 mcp__demo__word_count
+    await mcpManager.connectServer(
+      'demo',
+      { command: process.execPath, args: [mockServerPath], timeout_seconds: 10 },
+      pluginManager,
+    );
 
-    let step = 0;
-    const demoModel: Complete = async (history) => {
-      const last = history.at(-1);
-      // 响应上下文压缩摘要请求
-      if (
-        history.length === 1 &&
-        last?.role === 'user' &&
-        typeof last.content === 'string' &&
-        last.content.includes('压缩为简洁、准确的中文摘要')
-      ) {
+    const subAgentCompleteFactory: SubAgentCompleteFactory = (ctx) => {
+      let childStep = 0;
+      return async (history) => {
+        childStep++;
+        const firstQuestion = String(history[0]?.content ?? '');
+        const targetFile = firstQuestion.includes('app.ts') ? 'app.ts' : 'notes.txt';
+        if (childStep === 1) {
+          return {
+            text: '',
+            calls: [{ id: `${ctx.taskId}-c1`, name: 'read_file', args: { path: targetFile } }],
+            items: [{ role: 'assistant', content: `读取 ${targetFile}` }],
+            usage: { inputTokens: 60, outputTokens: 18, totalTokens: 78 },
+            durationMs: 12,
+          };
+        }
+        const toolContent = String(history.at(-1)?.content ?? '');
         const summary =
-          '目标：演示 Stage 5 插件/Hook 与会话压缩；read_file 输出中的密钥已自动脱敏为 [REDACTED]，' +
-          '经审批写入 hello.txt，且危险命令 rm -rf / 已被 safety-guard 在执行前拦截。';
+          ctx.role === 'reviewer'
+            ? `审查 ${targetFile} 完成：敏感 Token 已脱敏（包含 [REDACTED]=${toolContent.includes('[REDACTED]')}）。`
+            : `调研 ${targetFile} 完成：导出 greet(name: string) 函数。`;
         return {
           text: summary,
           calls: [],
           items: [{ role: 'assistant', content: summary }],
-          usage: { inputTokens: 170, outputTokens: 46, totalTokens: 216 },
-          durationMs: 11,
+          usage: { inputTokens: 75, outputTokens: 25, totalTokens: 100 },
+          durationMs: 14,
         };
-      }
+      };
+    };
 
-      step++;
-      if (step === 1) {
-        return {
-          text: '',
-          calls: [
-            { id: 'c1', name: 'list_files', args: {} },
-            { id: 'c2', name: 'read_file', args: { path: 'notes.txt' } },
-          ],
-          items: [{ role: 'assistant', content: '先列出目录并读取 notes.txt' }],
-          usage: { inputTokens: 120, outputTokens: 28, totalTokens: 148 },
-          durationMs: 15,
-        };
-      }
-      if (step === 2) {
-        const redactedContent = last?.role === 'tool' ? String(last.content) : '';
-        if (redactedContent.includes('sk-demo-')) {
-          throw new Error('演示失败：密钥未被 secret-redactor 脱敏');
-        }
+    const subAgentRunner = new SubAgentRunner({
+      protocol: 'chat',
+      completeFactory: subAgentCompleteFactory,
+      workspaceRoot: demoDir,
+      eventBus: pluginManager.getEventBus(),
+      hookRegistry: pluginManager.getHookRegistry(),
+      modelName: 'demo-offline',
+    });
+    const taskScheduler = new TaskScheduler(subAgentRunner, DEFAULT_MAX_CONCURRENCY);
+    pluginManager.register(createSubAgentPlugin(taskScheduler, subAgentRunner));
+
+    let parentStep = 0;
+    const parentModel: Complete = async (history) => {
+      parentStep++;
+      const last = history.at(-1);
+      if (parentStep === 1) {
         return {
           text: '',
           calls: [
             {
-              id: 'c3',
-              name: 'write_file',
-              args: { path: 'hello.txt', content: 'Hello Stage 5\n' },
+              id: 'p1',
+              name: 'mcp__demo__word_count',
+              args: { text: 'Stage 6 MCP stdio JSON-RPC demo' },
             },
+            { id: 'p2', name: 'read_file', args: { path: 'notes.txt' } },
           ],
-          items: [{ role: 'assistant', content: 'notes.txt 密钥已脱敏，继续写入 hello.txt' }],
-          usage: { inputTokens: 185, outputTokens: 32, totalTokens: 217 },
+          items: [{ role: 'assistant', content: '调用 MCP word_count 并读取 notes.txt' }],
+          usage: { inputTokens: 130, outputTokens: 32, totalTokens: 162 },
           durationMs: 16,
         };
       }
-      if (step === 3) {
-        const text =
-          '第一轮完成：read_file 返回给模型的内容已由 secret-redactor 脱敏为 [REDACTED]，并经审批写入 hello.txt。';
+      if (parentStep === 2) {
+        const redactedText = last?.role === 'tool' ? String(last.content) : '';
+        if (redactedText.includes('sk-demo-')) {
+          throw new Error('演示失败：notes.txt 中的密钥未被 secret-redactor 脱敏');
+        }
+        const mcpOutput = String(history.at(-2)?.content ?? '');
+        const text = `第 1 轮完成：MCP 返回 ${mcpOutput}；notes.txt 密钥已脱敏为 [REDACTED]。`;
         return {
           text,
           calls: [],
           items: [{ role: 'assistant', content: text }],
-          usage: { inputTokens: 210, outputTokens: 34, totalTokens: 244 },
-          durationMs: 12,
+          usage: { inputTokens: 160, outputTokens: 36, totalTokens: 196 },
+          durationMs: 14,
         };
       }
-      if (step === 4) {
+      if (parentStep === 3) {
         return {
           text: '',
-          calls: [{ id: 'c4', name: 'shell', args: { command: 'rm -rf /' } }],
-          items: [{ role: 'assistant', content: '尝试执行高危命令 rm -rf /' }],
-          usage: { inputTokens: 240, outputTokens: 26, totalTokens: 266 },
-          durationMs: 13,
+          calls: [
+            {
+              id: 'p3',
+              name: 'run_parallel_tasks',
+              args: {
+                max_concurrency: 2,
+                tasks: [
+                  { id: 'research-app', role: 'research', task: '阅读 app.ts 并总结导出函数' },
+                  { id: 'review-notes', role: 'reviewer', task: '审查 notes.txt 中的敏感信息处理' },
+                ],
+              },
+            },
+          ],
+          items: [{ role: 'assistant', content: '并行派发 2 个只读子 Agent' }],
+          usage: { inputTokens: 190, outputTokens: 42, totalTokens: 232 },
+          durationMs: 15,
         };
       }
-      if (step === 5) {
-        const blockedNote = last?.role === 'tool' ? String(last.content) : '未知结果';
-        const text = `第二轮完成：危险命令已在审批与执行前被拦下（${blockedNote}）。`;
-        return {
-          text,
-          calls: [],
-          items: [{ role: 'assistant', content: text }],
-          usage: { inputTokens: 265, outputTokens: 36, totalTokens: 301 },
-          durationMs: 11,
-        };
-      }
-      const text = '第三轮完成：工作区安全无损，准备落盘恢复并压缩历史上下文。';
+      const parallelReport = last?.role === 'tool' ? String(last.content) : '';
+      const text = '第 2 轮完成：已汇总 2 个并发只读 SubAgent 结论。\n' + parallelReport;
       return {
         text,
         calls: [],
         items: [{ role: 'assistant', content: text }],
-        usage: { inputTokens: 280, outputTokens: 28, totalTokens: 308 },
-        durationMs: 10,
+        usage: { inputTokens: 220, outputTokens: 45, totalTokens: 265 },
+        durationMs: 13,
       };
     };
 
-    const sessionStore = new SessionStore(sessionDir);
-    const auditLogger = createJsonlAuditLogger(auditPath);
-
-    console.log('Stage 5 离线演示（临时工作区：' + demoDir + '）');
-    const agent = new Agent('chat', demoModel, {
+    console.log('Stage 6 离线演示（临时工作区：' + demoDir + '）');
+    const agent = new Agent('chat', parentModel, {
       workspaceRoot: demoDir,
-      approver: demoApprover,
-      auditLogger,
-      sessionStore,
-      sessionId: 'demo-session',
+      sessionId: 'demo-stage6',
       modelName: 'demo-offline',
       pluginManager,
     });
+    subAgentRunner.attachParent(agent);
 
-    console.log('助手[第1轮]> ' + await agent.send('读取 notes.txt 并写入 hello.txt'));
-    console.log('助手[第2轮]> ' + await agent.send('尝试执行危险命令 rm -rf /'));
-    console.log('助手[第3轮]> ' + await agent.send('确认当前工作区状态'));
-    const savedPath = await agent.saveSession();
-    console.log(`会话落盘> ${agent.getSessionId()} -> ${savedPath}`);
+    console.log('助手[第1轮]> ' + await agent.send('通过 MCP 统计词数并读取 notes.txt'));
+    console.log('助手[第2轮]> ' + await agent.send('并发派发 2 个只读子 Agent 调研 app.ts 与审查 notes.txt'));
 
-    // 创建全新 Agent 实例并从磁盘恢复会话，验证跨实例持久化与上下文压缩。
-    const resumedAgent = new Agent('chat', demoModel, {
-      workspaceRoot: demoDir,
-      approver: demoApprover,
-      auditLogger,
-      sessionStore,
-      modelName: 'demo-offline',
-      pluginManager,
-    });
-    const resumed = await resumedAgent.resumeLatest();
-    if (!resumed) {
-      throw new Error('演示恢复会话失败');
+    console.log('\nMCP 状态（/mcp）>');
+    for (const line of formatMcpLines(mcpManager.listServers(), mcpManager.listTools())) {
+      console.log('  ' + line);
     }
-    console.log(
-      `会话恢复> 新实例已加载 ${resumed.sessionId}（${resumed.history.length} 条消息，累计 ${resumed.usage.totalTokens} Token）`,
-    );
 
-    const compaction = await resumedAgent.compact();
-    console.log('上下文压缩> ' + formatCompaction(compaction));
-    console.log(
-      '用量统计> ' +
-      formatUsage(resumedAgent.getSessionId(), resumedAgent.getUsage(), resumedAgent.getContextStats()),
-    );
+    console.log('\nSubAgent 任务记录（/tasks）>');
+    for (const line of formatTaskLines(taskScheduler.recentTasks())) {
+      console.log('  ' + line);
+    }
 
-    console.log('已加载插件（/plugins）>');
+    console.log('\n已加载插件（/plugins）>');
     for (const line of formatPluginLines(pluginManager.listPlugins())) {
       console.log('  ' + line);
     }
 
+    console.log(
+      '\n用量统计（/usage，含子 Agent 汇总）> ' +
+      formatUsage(agent.getSessionId(), agent.getUsage(), agent.getContextStats()),
+    );
+
     const timeline = pluginManager.getEventBus().recentEvents();
-    console.log(`事件时间线（/events，共 ${timeline.length} 条）>`);
+    console.log(`\n事件时间线（/events，共 ${timeline.length} 条）>`);
     for (const event of timeline) {
       console.log('  ' + formatAgentEvent(event));
     }
-
-    const auditContent = await readFile(auditPath, 'utf8');
-    const auditEvents = auditContent
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line) as AuditEvent);
-    const blockedCount = auditEvents.filter((item) => item.decision === 'blocked_by_hook').length;
-    console.log(`审计记录> 共 ${auditEvents.length} 条（其中 blocked_by_hook: ${blockedCount} 条）`);
   } finally {
+    await mcpManager.closeAll();
     await rm(demoDir, { recursive: true, force: true });
   }
 }
@@ -653,6 +792,7 @@ async function main(args: string[]): Promise<void> {
     ? path.resolve(opts.sessionDir)
     : path.join(workspaceRoot, '.agent', 'sessions');
   const sessionStore = new SessionStore(sessionDir);
+  const auditLogger = opts.auditLogPath ? createJsonlAuditLogger(opts.auditLogPath) : undefined;
   const resolvedClient = resolveClientConfig(protocol, {
     local: opts.local,
     timeoutMs: opts.timeoutMs,
@@ -661,61 +801,93 @@ async function main(args: string[]): Promise<void> {
     model: opts.model,
   });
 
-  const agent = new Agent(
-    protocol,
-    client(protocol, {
-      local: opts.local,
-      timeoutMs: opts.timeoutMs,
-      maxRetries: opts.maxRetries,
-      baseURL: opts.baseURL,
-      model: opts.model,
-      getTools: () => pluginManager.getAllToolDefinitions(),
-    }),
-    {
-      workspaceRoot,
-      approver,
-      auditLogger: opts.auditLogPath ? createJsonlAuditLogger(opts.auditLogPath) : undefined,
-      sessionStore,
-      sessionId: opts.sessionId,
-      modelName: resolvedClient.model,
-      maxContextTokens: opts.maxContextTokens,
-      pluginManager,
-    },
-  );
-
-  if (opts.resume) {
-    if (opts.sessionId) {
-      const loaded = await agent.loadSession(opts.sessionId);
-      console.log(`已恢复会话：${loaded.sessionId}（${loaded.history.length} 条消息）`);
-    } else {
-      const latest = await agent.resumeLatest();
-      if (latest) {
-        console.log(`已恢复最新会话：${latest.sessionId}（${latest.history.length} 条消息）`);
-      } else {
-        console.log(`未找到历史会话，将创建新会话：${agent.getSessionId()}`);
-      }
-    }
-  } else if (opts.sessionId && await fileExists(sessionStore.getFilePath(opts.sessionId))) {
-    const loaded = await agent.loadSession(opts.sessionId);
-    console.log(`已加载已有会话：${loaded.sessionId}（${loaded.history.length} 条消息）`);
-  }
-
-  async function ask(input: string): Promise<void> {
-    process.stdout.write('助手> ');
-    const onText: Emit | undefined = opts.stream
-      ? (part) => { process.stdout.write(part); }
-      : undefined;
-    try {
-      const text = await agent.send(input, onText);
-      if (!opts.stream) {
-        process.stdout.write(text);
-      }
-    } finally {
-      console.log();
-    }
-  }
+  // 连接配置的 MCP 服务器（.agent/mcp.json 或 --mcp-config），确保退出时在 finally 中关闭全部子进程。
+  const mcpLoaded = await loadWorkspaceMcpConfig(workspaceRoot, opts.mcpConfigPath);
+  const mcpManager = new McpManager(workspaceRoot);
 
   try {
+    if (mcpLoaded.config) {
+      await mcpManager.connectAll(mcpLoaded.config, pluginManager);
+    }
+
+    // 注册 SubAgent 委派与并发任务调度器插件
+    const subAgentRunner = new SubAgentRunner({
+      protocol,
+      completeFactory: (ctx) =>
+        client(protocol, {
+          local: opts.local,
+          timeoutMs: opts.timeoutMs,
+          maxRetries: opts.maxRetries,
+          baseURL: opts.baseURL,
+          model: opts.model,
+          systemPrompt: ctx.systemPrompt,
+          getTools: () => ctx.tools,
+        }),
+      workspaceRoot,
+      eventBus: pluginManager.getEventBus(),
+      hookRegistry: pluginManager.getHookRegistry(),
+      approver,
+      auditLogger,
+      modelName: resolvedClient.model,
+    });
+    const taskScheduler = new TaskScheduler(subAgentRunner, opts.maxConcurrency);
+    pluginManager.register(createSubAgentPlugin(taskScheduler, subAgentRunner));
+
+    const agent = new Agent(
+      protocol,
+      client(protocol, {
+        local: opts.local,
+        timeoutMs: opts.timeoutMs,
+        maxRetries: opts.maxRetries,
+        baseURL: opts.baseURL,
+        model: opts.model,
+        getTools: () => pluginManager.getAllToolDefinitions(),
+      }),
+      {
+        workspaceRoot,
+        approver,
+        auditLogger,
+        sessionStore,
+        sessionId: opts.sessionId,
+        modelName: resolvedClient.model,
+        maxContextTokens: opts.maxContextTokens,
+        pluginManager,
+      },
+    );
+    subAgentRunner.attachParent(agent);
+
+    if (opts.resume) {
+      if (opts.sessionId) {
+        const loaded = await agent.loadSession(opts.sessionId);
+        console.log(`已恢复会话：${loaded.sessionId}（${loaded.history.length} 条消息）`);
+      } else {
+        const latest = await agent.resumeLatest();
+        if (latest) {
+          console.log(`已恢复最新会话：${latest.sessionId}（${latest.history.length} 条消息）`);
+        } else {
+          console.log(`未找到历史会话，将创建新会话：${agent.getSessionId()}`);
+        }
+      }
+    } else if (opts.sessionId && await fileExists(sessionStore.getFilePath(opts.sessionId))) {
+      const loaded = await agent.loadSession(opts.sessionId);
+      console.log(`已加载已有会话：${loaded.sessionId}（${loaded.history.length} 条消息）`);
+    }
+
+    async function ask(input: string): Promise<void> {
+      process.stdout.write('助手> ');
+      const onText: Emit | undefined = opts.stream
+        ? (part) => { process.stdout.write(part); }
+        : undefined;
+      try {
+        const text = await agent.send(input, onText);
+        if (!opts.stream) {
+          process.stdout.write(text);
+        }
+      } finally {
+        console.log();
+      }
+    }
+
     if (words.length > 0) {
       await ask(words.join(' '));
       if (!opts.interactive) {
@@ -726,7 +898,7 @@ async function main(args: string[]): Promise<void> {
     console.log(
       `多轮对话（${protocol}，会话：${agent.getSessionId()}，工作区：${workspaceRoot}），` +
       '/usage 查看用量，/compact 压缩上下文，/plugins 查看插件，/events 查看事件，' +
-      '/save 保存，/load <id> 加载，/sessions 列出会话，/reset 清空，/exit 退出。',
+      '/mcp 查看 MCP，/tasks 查看子任务，/save 保存，/load <id> 加载，/sessions 列出会话，/reset 清空，/exit 退出。',
     );
     const reader = getReadline();
     while (!stdinClosed) {
@@ -742,6 +914,28 @@ async function main(args: string[]): Promise<void> {
       }
       if (question === '/usage') {
         console.log(formatUsage(agent.getSessionId(), agent.getUsage(), agent.getContextStats()));
+      } else if (question === '/mcp') {
+        for (const item of formatMcpLines(
+          mcpManager.listServers(),
+          mcpManager.listTools(),
+          mcpLoaded.loadedPath,
+        )) {
+          console.log(item);
+        }
+      } else if (question === '/tasks' || question.startsWith('/tasks ')) {
+        const rawLimit = question.slice('/tasks'.length).trim();
+        let limit: number | undefined;
+        if (rawLimit) {
+          const parsed = Number(rawLimit);
+          if (!Number.isInteger(parsed) || parsed <= 0) {
+            console.log('用法：/tasks [正整数条数]');
+            continue;
+          }
+          limit = parsed;
+        }
+        for (const item of formatTaskLines(taskScheduler.recentTasks(limit))) {
+          console.log(item);
+        }
       } else if (question === '/plugins') {
         for (const item of formatPluginLines(pluginManager.listPlugins(), shellHooks)) {
           console.log(item);
@@ -810,6 +1004,7 @@ async function main(args: string[]): Promise<void> {
     }
   } finally {
     rl?.close();
+    await mcpManager.closeAll();
   }
 }
 

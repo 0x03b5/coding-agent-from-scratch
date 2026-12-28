@@ -84,6 +84,8 @@ export type AgentOptions = {
   sessionStore?: SessionStore;
   sessionId?: string;
   modelName?: string;
+  maxSteps?: number;
+  allowedTools?: readonly string[];
   maxContextTokens?: number;
   compactRatio?: number;
   keepRecentTurns?: number;
@@ -141,6 +143,8 @@ export class Agent {
   private readonly auditLogger?: AuditLogger;
   private readonly sessionStore?: SessionStore;
   private readonly modelName: string;
+  private readonly maxSteps: number;
+  private readonly allowedTools?: ReadonlySet<string>;
   private readonly maxContextTokens: number;
   private readonly compactRatio: number;
   private readonly keepRecentTurns: number;
@@ -152,12 +156,18 @@ export class Agent {
   private createdAt: string;
   private history: Item[] = [];
   private sessionUsage: SessionUsage = emptyUsage();
+  // 在 send() 进行期间指向本轮的 pendingUsage，确保子 Agent 汇总的外部用量不会被提交覆盖。
+  private activePendingUsage?: SessionUsage;
   private compactions = 0;
 
   constructor(protocol: Protocol, complete: Complete, options: AgentOptions = {}) {
+    const maxSteps = options.maxSteps ?? MAX_STEPS;
     const maxContextTokens = options.maxContextTokens ?? DEFAULT_MAX_CONTEXT_TOKENS;
     const compactRatio = options.compactRatio ?? DEFAULT_COMPACT_RATIO;
     const keepRecentTurns = options.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
+    if (!Number.isInteger(maxSteps) || maxSteps <= 0) {
+      throw new Error('maxSteps 必须是大于 0 的整数');
+    }
     if (!Number.isInteger(maxContextTokens) || maxContextTokens <= 0) {
       throw new Error('maxContextTokens 必须是大于 0 的整数');
     }
@@ -175,6 +185,8 @@ export class Agent {
     this.auditLogger = options.auditLogger;
     this.sessionStore = options.sessionStore;
     this.modelName = options.modelName ?? 'unknown';
+    this.maxSteps = maxSteps;
+    this.allowedTools = options.allowedTools ? new Set(options.allowedTools) : undefined;
     this.maxContextTokens = maxContextTokens;
     this.compactRatio = compactRatio;
     this.keepRecentTurns = keepRecentTurns;
@@ -216,6 +228,20 @@ export class Agent {
 
   getUsage(): SessionUsage {
     return { ...this.sessionUsage };
+  }
+
+  /**
+   * 汇总外部（如 SubAgent 子会话）消耗的请求数、Token 与耗时到父会话统计中。
+   */
+  recordExternalUsage(usage: SessionUsage, durationMs?: number): void {
+    const target = this.activePendingUsage ?? this.sessionUsage;
+    target.requests += usage.requests;
+    target.inputTokens += usage.inputTokens;
+    target.outputTokens += usage.outputTokens;
+    target.totalTokens += usage.totalTokens;
+    const addedLatency =
+      durationMs !== undefined && durationMs > 0 ? durationMs : usage.totalLatencyMs;
+    target.totalLatencyMs += addedLatency;
   }
 
   getContextStats(): ContextStats {
@@ -339,6 +365,37 @@ export class Agent {
     const items: Item[] = [];
     for (const call of calls) {
       const summary = summarizeToolCall(call);
+      if (this.allowedTools && !this.allowedTools.has(call.name)) {
+        const message = '当前 Agent 未授权使用工具：' + call.name;
+        this.eventBus.publish('tool_before', this.sessionId, step, {
+          callId: call.id,
+          toolName: call.name,
+          risk: 'exec',
+          summary,
+          args: call.args,
+        });
+        await this.logAudit({
+          timestamp: new Date().toISOString(),
+          toolName: call.name,
+          risk: 'exec',
+          decision: 'deny',
+          durationMs: 0,
+          error: true,
+          summary,
+        });
+        this.eventBus.publish('tool_after', this.sessionId, step, {
+          callId: call.id,
+          toolName: call.name,
+          risk: 'exec',
+          decision: 'deny',
+          durationMs: 0,
+          error: true,
+          reason: message,
+        });
+        items.push(formatToolResult(this.protocol, call.id, message, true));
+        continue;
+      }
+
       const builtinDef = getToolDefinition(call.name);
       const customTool = builtinDef ? undefined : this.pluginManager?.getTool(call.name);
       const definition = builtinDef ?? customTool?.definition;
@@ -526,6 +583,7 @@ export class Agent {
       // 在副本上推进本轮状态：若任意步骤失败，内存历史/用量/压缩计数及磁盘会话都不会被污染。
       let pending: Item[] = [...this.history, { role: 'user', content: question }];
       const pendingUsage: SessionUsage = { ...this.sessionUsage };
+      this.activePendingUsage = pendingUsage;
       let pendingCompactions = this.compactions;
 
       const autoCompactThreshold = Math.floor(this.maxContextTokens * this.compactRatio);
@@ -552,7 +610,7 @@ export class Agent {
         }
       }
 
-      for (let step = 0; step < MAX_STEPS; step++) {
+      for (let step = 0; step < this.maxSteps; step++) {
         currentStep = step + 1;
         this.eventBus.publish('llm_request', this.sessionId, currentStep, {
           protocol: this.protocol,
@@ -601,14 +659,14 @@ export class Agent {
           });
           return reply.text;
         }
-        if (step === MAX_STEPS - 1) {
+        if (step === this.maxSteps - 1) {
           break;
         }
 
         const results = await this.runToolCalls(reply.calls, currentStep);
         pending.push(...results);
       }
-      throw new Error(`已达到 ${MAX_STEPS} 次模型调用上限`);
+      throw new Error(`已达到 ${this.maxSteps} 次模型调用上限`);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.eventBus.publish('turn_end', this.sessionId, currentStep, {
@@ -617,6 +675,8 @@ export class Agent {
         error: detail,
       });
       throw error;
+    } finally {
+      this.activePendingUsage = undefined;
     }
   }
 }
