@@ -14,13 +14,15 @@ const defaultEventBufferSize = 50
 type EventType string
 
 const (
-	EventTurnStart   EventType = "turn_start"
-	EventLLMRequest  EventType = "llm_request"
-	EventLLMResponse EventType = "llm_response"
-	EventToolBefore  EventType = "tool_before"
-	EventToolAfter   EventType = "tool_after"
-	EventCompaction  EventType = "compaction"
-	EventTurnEnd     EventType = "turn_end"
+	EventTurnStart     EventType = "turn_start"
+	EventLLMRequest    EventType = "llm_request"
+	EventLLMResponse   EventType = "llm_response"
+	EventToolBefore    EventType = "tool_before"
+	EventToolAfter     EventType = "tool_after"
+	EventCompaction    EventType = "compaction"
+	EventTurnEnd       EventType = "turn_end"
+	EventSubAgentStart EventType = "subagent_start"
+	EventSubAgentEnd   EventType = "subagent_end"
 )
 
 // AgentEvent 是事件总线中流转的强类型生命周期事件（对应 Java 的不可变 Event record）。
@@ -172,6 +174,16 @@ func formatEventDetail(ev AgentEvent) string {
 			return fmt.Sprintf("success=false error=%q duration=%vms", truncateRunes(errMsg, 80), ev.Data["duration_ms"])
 		}
 		return fmt.Sprintf("success=%v duration=%vms", ev.Data["success"], ev.Data["duration_ms"])
+	case EventSubAgentStart:
+		return fmt.Sprintf("id=%s role=%s allow_write=%v max_steps=%v task=%q",
+			str(ev.Data["task_id"]), str(ev.Data["role"]), ev.Data["allow_write"], ev.Data["max_steps"], truncateRunes(str(ev.Data["task"]), 60))
+	case EventSubAgentEnd:
+		if errMsg := str(ev.Data["error"]); errMsg != "" {
+			return fmt.Sprintf("id=%s role=%s success=false error=%q tokens=%v duration=%vms",
+				str(ev.Data["task_id"]), str(ev.Data["role"]), truncateRunes(errMsg, 80), ev.Data["total_tokens"], ev.Data["duration_ms"])
+		}
+		return fmt.Sprintf("id=%s role=%s success=%v tokens=%v duration=%vms",
+			str(ev.Data["task_id"]), str(ev.Data["role"]), ev.Data["success"], ev.Data["total_tokens"], ev.Data["duration_ms"])
 	}
 	return ""
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -105,11 +106,14 @@ type Agent struct {
 	MaxContextTokens int
 	CompactRatio     float64
 	KeepRecentTurns  int
+	MaxSteps         int
+	AllowedTools     map[string]bool
 	EventBus         *EventBus
 	Hooks            *HookRegistry
 	Plugins          *PluginManager
 	history          []Object
 	sessionApproved  map[string]bool
+	usageMu          sync.Mutex
 	usage            SessionUsage
 	compactions      int
 	createdAt        string
@@ -140,6 +144,9 @@ func (a *Agent) emitEvent(evType EventType, step int, data map[string]any) {
 }
 
 func (a *Agent) resolveTool(name string) (ToolDef, ToolExecutor, bool) {
+	if a.AllowedTools != nil && !a.AllowedTools[name] {
+		return ToolDef{}, nil, false
+	}
 	if def, ok := findTool(name); ok {
 		return def, nil, true
 	}
@@ -149,6 +156,13 @@ func (a *Agent) resolveTool(name string) (ToolDef, ToolExecutor, bool) {
 		}
 	}
 	return ToolDef{}, nil, false
+}
+
+func (a *Agent) effectiveMaxSteps() int {
+	if a.MaxSteps > 0 {
+		return a.MaxSteps
+	}
+	return maxSteps
 }
 
 func (a *Agent) runBeforeToolHooks(ctx ToolHookContext) (ToolHookContext, HookDecision) {
@@ -182,9 +196,22 @@ func (a *Agent) runAfterToolHooks(ctx ToolAfterContext) string {
 	return current.Output
 }
 
-// Usage 返回当前会话累计的请求次数、Token 用量与总耗时。
+// Usage 返回当前会话累计的请求次数、Token 用量与总耗时（并发安全）。
 func (a *Agent) Usage() SessionUsage {
+	a.usageMu.Lock()
+	defer a.usageMu.Unlock()
 	return a.usage
+}
+
+// AddUsage 以并发安全的方式汇总外部用量（例如并发执行的 SubAgent 向上汇总至父 Agent）。
+func (a *Agent) AddUsage(delta SessionUsage) {
+	a.usageMu.Lock()
+	defer a.usageMu.Unlock()
+	a.usage.Requests += delta.Requests
+	a.usage.InputTokens += delta.InputTokens
+	a.usage.OutputTokens += delta.OutputTokens
+	a.usage.TotalTokens += delta.TotalTokens
+	a.usage.TotalLatencyMs += delta.TotalLatencyMs
 }
 
 // HistoryLen 返回当前已提交的历史消息条数。
@@ -232,7 +259,9 @@ func (a *Agent) ContextStats() ContextStats {
 func (a *Agent) Reset() {
 	a.history = nil
 	a.sessionApproved = nil
+	a.usageMu.Lock()
 	a.usage = SessionUsage{}
+	a.usageMu.Unlock()
 	a.compactions = 0
 }
 
@@ -240,7 +269,9 @@ func (a *Agent) Reset() {
 func (a *Agent) ApplySession(rec SessionRecord) {
 	a.SessionID = rec.SessionID
 	a.history = slices.Clone(rec.History)
+	a.usageMu.Lock()
 	a.usage = rec.Usage
+	a.usageMu.Unlock()
 	a.compactions = rec.Compactions
 	a.createdAt = rec.CreatedAt
 	// 加载历史会话时务必重置审批缓存，避免旧会话上下文继承高风险工具的自动放行授权。
@@ -267,7 +298,7 @@ func (a *Agent) SaveSession() (string, error) {
 		CreatedAt:   a.createdAt,
 		UpdatedAt:   now,
 		History:     slices.Clone(a.history),
-		Usage:       a.usage,
+		Usage:       a.Usage(),
 		Compactions: a.compactions,
 	}
 	return a.SessionStore.Save(rec)
@@ -379,11 +410,13 @@ func (a *Agent) recordUsage(reply Reply) {
 	if total == 0 && (reply.Usage.InputTokens > 0 || reply.Usage.OutputTokens > 0) {
 		total = reply.Usage.InputTokens + reply.Usage.OutputTokens
 	}
+	a.usageMu.Lock()
 	a.usage.Requests++
 	a.usage.InputTokens += reply.Usage.InputTokens
 	a.usage.OutputTokens += reply.Usage.OutputTokens
 	a.usage.TotalTokens += total
 	a.usage.TotalLatencyMs += reply.DurationMs
+	a.usageMu.Unlock()
 }
 
 func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr error) {
@@ -428,8 +461,9 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 			})
 		}
 	}
-	// Go 1.22 起支持 range 整数，等价于 Java 的 for (int step = 0; step < maxSteps; step++)。
-	for step := range maxSteps {
+	stepsLimit := a.effectiveMaxSteps()
+	// Go 1.22 起支持 range 整数，等价于 Java 的 for (int step = 0; step < stepsLimit; step++)。
+	for step := range stepsLimit {
 		stepNum := step + 1
 		lastStep = stepNum
 		a.emitEvent(EventLLMRequest, stepNum, Object{
@@ -474,13 +508,13 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 			}
 			return reply.Text, nil
 		}
-		if step == maxSteps-1 {
+		if step == stepsLimit-1 {
 			// 已到最后一步，不再执行无后续模型可消费的工具调用。
 			break
 		}
 		pending = append(pending, a.toolResults(reply.Calls, stepNum)...)
 	}
-	return "", fmt.Errorf("已达到 %d 次模型调用上限", maxSteps)
+	return "", fmt.Errorf("已达到 %d 次模型调用上限", stepsLimit)
 }
 
 func (a *Agent) emitAudit(event AuditEvent) {
@@ -521,6 +555,9 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 			Summary:    summary,
 		})
 		msg := "未知工具: " + call.Name
+		if a.AllowedTools != nil && !a.AllowedTools[call.Name] {
+			msg = "当前 SubAgent 不允许调用工具: " + call.Name
+		}
 		a.emitEvent(EventToolAfter, step, Object{
 			"tool_name":     call.Name,
 			"call_id":       call.ID,
@@ -710,12 +747,15 @@ func newJSONLAuditLogger(path string) (AuditLogger, func() error, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("打开审计日志文件失败: %w", err)
 	}
+	var writeMu sync.Mutex
 	logger := func(event AuditEvent) {
 		line, err := json.Marshal(event)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, "序列化审计事件失败：", err)
 			return
 		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		if _, err := file.Write(append(line, '\n')); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, "写入审计日志失败：", err)
 		}

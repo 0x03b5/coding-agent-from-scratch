@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // ToolExecutor 是插件自定义工具的执行函数，接收工作目录与调用参数，返回结果文本和是否出错。
@@ -69,10 +70,11 @@ func (c *PluginContext) AddAfterToolHook(hook AfterToolHook) {
 	c.manager.Hooks.AddAfterTool(hook)
 }
 
-// PluginManager 统一管理已加载插件、自定义工具表、HookRegistry 与 EventBus。
+// PluginManager 统一管理已加载插件、自定义工具表、HookRegistry 与 EventBus（并发安全）。
 type PluginManager struct {
 	EventBus    *EventBus
 	Hooks       *HookRegistry
+	mu          sync.RWMutex
 	plugins     []Plugin
 	customTools []CustomTool
 	toolIndex   map[string]CustomTool
@@ -98,13 +100,24 @@ func (m *PluginManager) Register(p Plugin) {
 	if m == nil || p == nil {
 		return
 	}
+	m.mu.Lock()
 	for _, existing := range m.plugins {
 		if existing.Name() == p.Name() {
+			m.mu.Unlock()
 			return
 		}
 	}
 	m.plugins = append(m.plugins, p)
+	m.mu.Unlock()
 	p.Register(&PluginContext{manager: m})
+}
+
+// RegisterTool 直接向 PluginManager 注册一个自定义工具（例如 MCP 动态发现的远端工具）。
+func (m *PluginManager) RegisterTool(tool CustomTool) {
+	if m == nil {
+		return
+	}
+	m.registerTool(tool)
 }
 
 func (m *PluginManager) registerTool(tool CustomTool) {
@@ -123,6 +136,8 @@ func (m *PluginManager) registerTool(tool CustomTool) {
 			"additionalProperties": false,
 		}
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.toolIndex == nil {
 		m.toolIndex = map[string]CustomTool{}
 	}
@@ -141,7 +156,12 @@ func (m *PluginManager) registerTool(tool CustomTool) {
 
 // Plugins 返回所有已注册插件的名称与说明。
 func (m *PluginManager) Plugins() []PluginInfo {
-	if m == nil || len(m.plugins) == 0 {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.plugins) == 0 {
 		return nil
 	}
 	infos := make([]PluginInfo, 0, len(m.plugins))
@@ -156,7 +176,12 @@ func (m *PluginManager) Plugins() []PluginInfo {
 
 // CustomTools 返回插件注册的所有自定义工具副本。
 func (m *PluginManager) CustomTools() []CustomTool {
-	if m == nil || len(m.customTools) == 0 {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.customTools) == 0 {
 		return nil
 	}
 	return slices.Clone(m.customTools)
@@ -164,7 +189,12 @@ func (m *PluginManager) CustomTools() []CustomTool {
 
 // ExtraToolDefs 仅返回插件新增的自定义工具定义列表，供 Client.ExtraTools 下发给模型。
 func (m *PluginManager) ExtraToolDefs() []ToolDef {
-	if m == nil || len(m.customTools) == 0 {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.customTools) == 0 {
 		return nil
 	}
 	defs := make([]ToolDef, 0, len(m.customTools))
@@ -188,7 +218,12 @@ func (m *PluginManager) AllToolDefs() []ToolDef {
 
 // FindCustomTool 按名称查找插件注册的自定义工具。
 func (m *PluginManager) FindCustomTool(name string) (CustomTool, bool) {
-	if m == nil || m.toolIndex == nil {
+	if m == nil {
+		return CustomTool{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.toolIndex == nil {
 		return CustomTool{}, false
 	}
 	t, ok := m.toolIndex[name]

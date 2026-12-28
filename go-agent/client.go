@@ -30,18 +30,25 @@ const (
 
 // Client 封装官方 OpenAI Go SDK 与 Anthropic Go SDK，统一对外暴露 Complete 方法。
 type Client struct {
-	Protocol    string
-	BaseURL     string
-	Model       string
-	Key         string
-	Timeout     time.Duration
-	MaxRetries  int
-	RequireTool bool
-	ExtraTools  []ToolDef
+	Protocol     string
+	BaseURL      string
+	Model        string
+	Key          string
+	Timeout      time.Duration
+	MaxRetries   int
+	RequireTool  bool
+	ExtraTools   []ToolDef
+	Tools        []ToolDef
+	SystemPrompt string
 }
 
-// effectiveTools 返回内置工具与插件动态注册的自定义工具合并列表，统一发送给三种协议。
+// effectiveTools 返回下发给模型的工具列表：
+// 若显式设置了 Tools（例如 SubAgent 隔离工具集），则严格仅使用 Tools；
+// 否则返回内置工具与插件/MCP 动态注册工具的合并列表。
 func (c Client) effectiveTools() []ToolDef {
+	if c.Tools != nil {
+		return c.Tools
+	}
 	if len(c.ExtraTools) == 0 {
 		return allTools
 	}
@@ -49,6 +56,13 @@ func (c Client) effectiveTools() []ToolDef {
 	merged = append(merged, allTools...)
 	merged = append(merged, c.ExtraTools...)
 	return merged
+}
+
+func (c Client) effectiveSystemPrompt() string {
+	if strings.TrimSpace(c.SystemPrompt) != "" {
+		return c.SystemPrompt
+	}
+	return systemPrompt
 }
 
 // configure 按协议与运行模式（本机预设/自定义本地模型或云端环境变量）初始化官方 SDK 客户端配置。
@@ -246,7 +260,7 @@ func (c Client) shouldForceTool(history []Object) bool {
 
 func (c Client) buildChatParams(history []Object, streaming bool) openai.ChatCompletionNewParams {
 	messages := make([]openai.ChatCompletionMessageParamUnion, 0, len(history)+1)
-	messages = append(messages, openai.SystemMessage(systemPrompt))
+	messages = append(messages, openai.SystemMessage(c.effectiveSystemPrompt()))
 	for _, item := range history {
 		switch item["role"] {
 		case "user":
@@ -430,7 +444,7 @@ func (c Client) buildResponsesParams(history []Object) responses.ResponseNewPara
 
 	params := responses.ResponseNewParams{
 		Model:        shared.ResponsesModel(c.Model),
-		Instructions: openaiparam.NewOpt(systemPrompt),
+		Instructions: openaiparam.NewOpt(c.effectiveSystemPrompt()),
 		Input:        responses.ResponseNewParamsInputUnion{OfInputItemList: inputItems},
 		Store:        openaiparam.NewOpt(false),
 		Include:      []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
@@ -576,8 +590,12 @@ func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParam
 	toolDefs := c.effectiveTools()
 	tools := make([]anthropic.ToolUnionParam, 0, len(toolDefs))
 	for _, def := range toolDefs {
+		props := def.Schema["properties"]
+		if props == nil {
+			props = Object{}
+		}
 		inputSchema := anthropic.ToolInputSchemaParam{
-			Properties: def.Schema["properties"],
+			Properties: props,
 		}
 		if req, ok := def.Schema["required"].([]string); ok {
 			inputSchema.Required = req
@@ -605,7 +623,7 @@ func (c Client) buildAnthropicParams(history []Object) anthropic.MessageNewParam
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(c.Model),
 		MaxTokens: 2048,
-		System:    []anthropic.TextBlockParam{{Text: systemPrompt}},
+		System:    []anthropic.TextBlockParam{{Text: c.effectiveSystemPrompt()}},
 		Messages:  messages,
 		Tools:     tools,
 	}

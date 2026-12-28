@@ -8,14 +8,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// runDemo 在临时目录中运行离线演示（无需 API Key），展示第五阶段完整闭环：
-// 1. 内置插件（SafetyGuardPlugin + SecretRedactorPlugin）与 EventBus 生命周期事件总线；
-// 2. read_file 返回包含模拟密钥 sk-demo-... 的文本时，SecretRedactorPlugin 在送给模型前自动脱敏为 [REDACTED]；
-// 3. write_file 经审批执行；高危命令 shell("rm -rf /") 在审批与执行之前即被 SafetyGuardPlugin 拦截（blocked_by_hook）；
-// 4. Session 自动持久化 -> 新建 Agent 实例恢复 -> 上下文压缩 -> 展示 /plugins、/usage、事件时间线与审计日志。
+// runDemo 在临时目录中运行离线演示（无需 API Key），展示第六阶段完整闭环：
+// 1. 拉起内置纯 Go MCP stdio 服务端，完成真实 JSON-RPC 2.0 initialize -> tools/list -> mcp__demo__word_count 调用；
+// 2. 结合默认插件（SafetyGuardPlugin + SecretRedactorPlugin），验证 read_file 密钥自动脱敏；
+// 3. 通过 run_parallel_tasks 有界并发调度 2 个隔离的只读 SubAgent，汇总 Token 用量并发布 subagent_start/subagent_end 事件；
+// 4. 展示 /mcp、/tasks、/plugins、/usage 与事件总线时间线，并优雅关闭 MCP 子进程。
 func runDemo() error {
 	tmpDir, err := os.MkdirTemp("", "go-agent-demo-*")
 	if err != nil {
@@ -24,10 +25,20 @@ func runDemo() error {
 	// defer 类似 Java 的 try-finally，函数退出时自动清理临时演示目录。
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	samplePath := filepath.Join(tmpDir, "hello.txt")
-	sampleContent := "Hello from stage-5-events-hooks!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n欢迎学习事件总线、插件机制与 Hook 拦截。\n"
-	if err := os.WriteFile(samplePath, []byte(sampleContent), 0o644); err != nil {
+	helloPath := filepath.Join(tmpDir, "hello.txt")
+	helloContent := "Hello from stage-6-mcp-subagent!\nDEMO_API_KEY=sk-demo-9876543210abcdef\nMCP stdio + SubAgent 并发调度演示。\n"
+	if err := os.WriteFile(helloPath, []byte(helloContent), 0o644); err != nil {
 		return err
+	}
+	designPath := filepath.Join(tmpDir, "design.md")
+	designContent := "# Stage 6 Design\n- MCP stdio JSON-RPC 2.0 client\n- Isolated SubAgentRunner with recursion guard\n- Bounded TaskScheduler (default=3, max=5)\n"
+	if err := os.WriteFile(designPath, []byte(designContent), 0o644); err != nil {
+		return err
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("获取当前可执行文件路径失败: %w", err)
 	}
 
 	eventBus := NewEventBus()
@@ -36,183 +47,217 @@ func runDemo() error {
 	pluginManager.Register(SafetyGuardPlugin{})
 	pluginManager.Register(SecretRedactorPlugin{})
 
-	step := 0
-	mockComplete := func(history []Object, _ Emit) (Reply, error) {
-		lastUser := str(history[len(history)-1]["content"])
-		// 压缩摘要请求走纯文本总结分支
-		if len(history) == 1 && strings.Contains(lastUser, "压缩为简洁的中文摘要") {
-			summary := "已读取 hello.txt（敏感密钥已由 secret-redactor 脱敏）；经审批写入 notes.txt；高危命令 rm -rf / 被 safety-guard 提前拦截；随后恢复会话并确认状态完整。"
-			return Reply{
-				Text:       summary,
-				Items:      []Object{{"role": "assistant", "content": summary}},
-				Usage:      Usage{InputTokens: 165, OutputTokens: 48, TotalTokens: 213},
-				DurationMs: 14,
-			}, nil
-		}
+	// 通过真实跨进程 stdio 连接内置 Demo MCP Server（零外部运行时依赖）。
+	mcpManager := NewMcpManager(tmpDir)
+	defer func() { _ = mcpManager.Close() }()
+	if _, err := mcpManager.ConnectServer("demo", McpServerConfig{
+		Command:        exePath,
+		Env:            map[string]string{"GO_AGENT_MCP_DEMO_SERVER": "1"},
+		TimeoutSeconds: 10,
+	}); err != nil {
+		return fmt.Errorf("演示连接内置 MCP 服务失败: %w", err)
+	}
+	mcpManager.RegisterTools(pluginManager)
 
-		step++
-		switch step {
-		case 1:
-			calls := []Call{
-				{ID: "demo-1", Name: "list_files", Args: Object{}},
-				{ID: "demo-2", Name: "read_file", Args: Object{"path": "hello.txt"}},
-			}
-			return Reply{
-				Calls:      calls,
-				Items:      []Object{{"role": "assistant", "content": "先查看目录和 hello.txt"}},
-				Usage:      Usage{InputTokens: 120, OutputTokens: 35, TotalTokens: 155},
-				DurationMs: 18,
-			}, nil
-		case 2:
-			readOut := str(history[len(history)-1]["content"])
-			text := fmt.Sprintf("已读取 hello.txt，密钥脱敏校验：包含 [REDACTED]=%v，原始 sk-demo 泄露=%v。",
-				strings.Contains(readOut, "[REDACTED]"), strings.Contains(readOut, "sk-demo-"))
-			return Reply{
-				Text:       text,
-				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 165, OutputTokens: 32, TotalTokens: 197},
-				DurationMs: 16,
-			}, nil
-		case 3:
-			call := Call{
-				ID:   "demo-3",
-				Name: "write_file",
-				Args: Object{"path": "notes.txt", "content": "stage-5 事件总线与插件机制演示\n第二行内容\n"},
-			}
-			return Reply{
-				Calls:      []Call{call},
-				Items:      []Object{{"role": "assistant", "content": "写入 notes.txt"}},
-				Usage:      Usage{InputTokens: 195, OutputTokens: 40, TotalTokens: 235},
-				DurationMs: 20,
-			}, nil
-		case 4:
-			call := Call{
-				ID:   "demo-4",
-				Name: "shell",
-				Args: Object{"command": "rm -rf /"},
-			}
-			return Reply{
-				Calls:      []Call{call},
-				Items:      []Object{{"role": "assistant", "content": "尝试执行危险命令 rm -rf /"}},
-				Usage:      Usage{InputTokens: 220, OutputTokens: 38, TotalTokens: 258},
-				DurationMs: 19,
-			}, nil
-		case 5:
-			lastResult := str(history[len(history)-1]["content"])
-			text := fmt.Sprintf("经审批写入了 notes.txt；随后危险 shell 调用收到「%s」，系统安全未受影响。", lastResult)
-			return Reply{
-				Text:       text,
-				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 245, OutputTokens: 50, TotalTokens: 295},
-				DurationMs: 21,
-			}, nil
-		default:
-			text := fmt.Sprintf("已从磁盘恢复会话，当前收到历史消息 %d 条，notes.txt 内容保持完好。", len(history))
-			return Reply{
-				Text:       text,
-				Items:      []Object{{"role": "assistant", "content": text}},
-				Usage:      Usage{InputTokens: 265, OutputTokens: 36, TotalTokens: 301},
-				DurationMs: 17,
-			}, nil
-		}
+	var auditMu sync.Mutex
+	var auditEvents []AuditEvent
+	auditLogger := func(ev AuditEvent) {
+		auditMu.Lock()
+		auditEvents = append(auditEvents, ev)
+		auditMu.Unlock()
 	}
 
 	demoApprover := func(req ApprovalRequest) ApprovalDecision {
 		fmt.Printf("[审批演示] 工具: %s %s | %s\n", req.ToolName, req.Risk.Label(), req.Summary)
-		if req.ToolName == "write_file" {
-			fmt.Println("  -> 演示决定: AllowOnce（允许本次）")
-			return AllowOnce
-		}
-		fmt.Println("  -> 演示决定: Deny（拒绝）")
 		return Deny
 	}
 
-	var auditEvents []AuditEvent
-	auditLogger := func(ev AuditEvent) {
-		auditEvents = append(auditEvents, ev)
-	}
-
 	store := NewSessionStore(DefaultSessionDir(tmpDir))
-	sessionID := "demo-stage5"
+	sessionID := "demo-stage6"
 
-	fmt.Printf("离线演示工作目录（退出自动清理）：%s\n", tmpDir)
-	firstAgent := Agent{
+	parentAgent := Agent{
 		Protocol:         "chat",
 		Model:            "offline-demo",
-		Complete:         mockComplete,
 		WorkspaceRoot:    tmpDir,
 		Approver:         demoApprover,
 		AuditLogger:      auditLogger,
 		SessionID:        sessionID,
 		SessionStore:     store,
 		MaxContextTokens: 4000,
-		KeepRecentTurns:  1,
+		KeepRecentTurns:  2,
 		EventBus:         eventBus,
 		Hooks:            hookRegistry,
 		Plugins:          pluginManager,
 	}
 
-	ans1, err := firstAgent.Send("第 1 轮：请查看目录并读取 hello.txt（演示 secret-redactor 脱敏）", nil)
+	runner := NewSubAgentRunner(&parentAgent, nil)
+	runner.CompleteFactory = func(spec SubAgentChildSpec) Complete {
+		childStep := 0
+		return func(history []Object, _ Emit) (Reply, error) {
+			childStep++
+			if childStep == 1 {
+				if spec.Task.Role == "research" {
+					return Reply{
+						Calls:      []Call{{ID: spec.Task.ID + "-c1", Name: "read_file", Args: Object{"path": "design.md"}}},
+						Items:      []Object{{"role": "assistant", "content": "读取 design.md"}},
+						Usage:      Usage{InputTokens: 90, OutputTokens: 25, TotalTokens: 115},
+						DurationMs: 12,
+					}, nil
+				}
+				return Reply{
+					Calls:      []Call{{ID: spec.Task.ID + "-c1", Name: "list_files", Args: Object{}}},
+					Items:      []Object{{"role": "assistant", "content": "列出工作区文件"}},
+					Usage:      Usage{InputTokens: 85, OutputTokens: 20, TotalTokens: 105},
+					DurationMs: 11,
+				}, nil
+			}
+			toolOut := str(history[len(history)-1]["content"])
+			summary := fmt.Sprintf("[%s:%s] 工具只读检查完成：%s", spec.Task.ID, spec.Task.Role, truncateRunes(collapseWhitespace(toolOut), 80))
+			return Reply{
+				Text:       summary,
+				Items:      []Object{{"role": "assistant", "content": summary}},
+				Usage:      Usage{InputTokens: 110, OutputTokens: 30, TotalTokens: 140},
+				DurationMs: 14,
+			}, nil
+		}
+	}
+	scheduler := NewTaskScheduler(runner, defaultMaxConcurrency)
+	pluginManager.Register(SubAgentPlugin{Scheduler: scheduler})
+
+	step := 0
+	parentAgent.Complete = func(history []Object, _ Emit) (Reply, error) {
+		step++
+		switch step {
+		case 1:
+			calls := []Call{
+				{ID: "demo-1", Name: "mcp__demo__word_count", Args: Object{"text": "MCP stdio JSON-RPC 2.0 works in pure Go"}},
+				{ID: "demo-2", Name: "read_file", Args: Object{"path": "hello.txt"}},
+			}
+			return Reply{
+				Calls:      calls,
+				Items:      []Object{{"role": "assistant", "content": "先调用 MCP word_count 工具并读取 hello.txt"}},
+				Usage:      Usage{InputTokens: 140, OutputTokens: 40, TotalTokens: 180},
+				DurationMs: 16,
+			}, nil
+		case 2:
+			mcpOut := str(history[len(history)-2]["content"])
+			readOut := str(history[len(history)-1]["content"])
+			text := fmt.Sprintf("MCP word_count 返回「%s」；hello.txt 密钥脱敏校验：包含 [REDACTED]=%v，原始 sk-demo 泄露=%v。",
+				mcpOut, strings.Contains(readOut, "[REDACTED]"), strings.Contains(readOut, "sk-demo-"))
+			return Reply{
+				Text:       text,
+				Items:      []Object{{"role": "assistant", "content": text}},
+				Usage:      Usage{InputTokens: 180, OutputTokens: 45, TotalTokens: 225},
+				DurationMs: 15,
+			}, nil
+		case 3:
+			call := Call{
+				ID:   "demo-3",
+				Name: "run_parallel_tasks",
+				Args: Object{
+					"max_concurrency": 2,
+					"tasks": []Object{
+						{"id": "t-research", "role": "research", "task": "读取 design.md 并概括阶段 6 核心能力"},
+						{"id": "t-review", "role": "reviewer", "task": "列出工作区文件并确认只读边界"},
+					},
+				},
+			}
+			return Reply{
+				Calls:      []Call{call},
+				Items:      []Object{{"role": "assistant", "content": "并发委派 2 个只读 SubAgent"}},
+				Usage:      Usage{InputTokens: 210, OutputTokens: 50, TotalTokens: 260},
+				DurationMs: 18,
+			}, nil
+		default:
+			parallelOut := str(history[len(history)-1]["content"])
+			text := fmt.Sprintf("并行子任务调度完成（包含 t-research=%v，t-review=%v），结果已汇总至父 Agent。",
+				strings.Contains(parallelOut, "t-research"), strings.Contains(parallelOut, "t-review"))
+			return Reply{
+				Text:       text,
+				Items:      []Object{{"role": "assistant", "content": text}},
+				Usage:      Usage{InputTokens: 240, OutputTokens: 48, TotalTokens: 288},
+				DurationMs: 17,
+			}, nil
+		}
+	}
+
+	fmt.Printf("离线演示工作目录（退出自动清理）：%s\n", tmpDir)
+
+	ans1, err := parentAgent.Send("第 1 轮：通过 MCP stdio 调用 word_count 并读取 hello.txt（验证密钥脱敏）", nil)
 	if err != nil {
 		return err
 	}
 	fmt.Println("离线演示 · 第 1 轮：", ans1)
 
-	ans2, err := firstAgent.Send("第 2 轮：请写入 notes.txt 并尝试执行 rm -rf /（演示 safety-guard 拦截）", nil)
+	ans2, err := parentAgent.Send("第 2 轮：通过 run_parallel_tasks 并发启动 2 个只读 SubAgent", nil)
 	if err != nil {
 		return err
 	}
 	fmt.Println("离线演示 · 第 2 轮：", ans2)
 
-	savedPath, err := store.Path(sessionID)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("会话已自动持久化至：%s\n", savedPath)
-
-	// 模拟进程重启：新建一个干净的 Agent 实例并从磁盘恢复会话
-	resumedAgent := Agent{
-		Protocol:         "chat",
-		Model:            "offline-demo",
-		Complete:         mockComplete,
-		WorkspaceRoot:    tmpDir,
-		Approver:         demoApprover,
-		AuditLogger:      auditLogger,
-		SessionStore:     store,
-		MaxContextTokens: 4000,
-		KeepRecentTurns:  1,
-		EventBus:         eventBus,
-		Hooks:            hookRegistry,
-		Plugins:          pluginManager,
-	}
-	rec, err := resumedAgent.LoadSession(sessionID)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("新 Agent 已恢复会话 %s（恢复历史 %d 条，累计 %d tokens）\n", rec.SessionID, len(rec.History), rec.Usage.TotalTokens)
-
-	ans3, err := resumedAgent.Send("第 3 轮（恢复后）：确认历史上下文是否完整", nil)
-	if err != nil {
-		return err
-	}
-	fmt.Println("离线演示 · 第 3 轮：", ans3)
-
-	compRes, err := resumedAgent.Compact()
-	if err != nil {
-		return err
-	}
-	fmt.Printf("上下文压缩结果：消息 %d -> %d 条 | 估算 Token ~%d -> ~%d | 已压缩旧轮次 %d 轮\n",
-		compRes.BeforeMessages, compRes.AfterMessages, compRes.BeforeTokens, compRes.AfterTokens, compRes.SummarizedTurns)
-
+	printMcpStatus(mcpManager)
+	printTasks(scheduler, 20)
 	printPlugins(pluginManager)
-	printUsage(&resumedAgent)
+	printUsage(&parentAgent)
 	printEvents(eventBus, 50)
+
+	auditMu.Lock()
+	defer auditMu.Unlock()
 	fmt.Printf("审计记录：共 %d 条\n", len(auditEvents))
 	for _, ev := range auditEvents {
 		fmt.Printf("  - [%s] tool=%s risk=%s decision=%s err=%v duration=%dms (%s)\n",
 			ev.Timestamp, ev.ToolName, ev.Risk, ev.Decision, ev.Error, ev.DurationMs, ev.Summary)
 	}
 	return nil
+}
+
+func printMcpStatus(manager *McpManager) {
+	if manager == nil {
+		fmt.Println("未启用 MCP 管理器。")
+		return
+	}
+	servers := manager.Servers()
+	tools := manager.Tools()
+	if len(servers) == 0 {
+		fmt.Println("当前未连接任何 MCP Server（可在工作目录配置 .agent/mcp.json 或通过 --mcp-config 指定）。")
+		return
+	}
+	fmt.Printf("已连接 MCP Server（共 %d 个 | 发现工具 %d 个）：\n", len(servers), len(tools))
+	for _, s := range servers {
+		status := "connected"
+		if !s.Connected {
+			status = "closed"
+		}
+		fmt.Printf("  - %s [%s] command=%s tools=%d\n", s.Name, status, s.Command, s.ToolCount)
+	}
+	for _, t := range tools {
+		risk := RiskExec
+		if t.ReadOnlyHint {
+			risk = RiskReadOnly
+		}
+		fmt.Printf("  * %s %s: %s\n", t.FullName, risk.Label(), t.Description)
+	}
+}
+
+func printTasks(scheduler *TaskScheduler, limit int) {
+	if scheduler == nil {
+		fmt.Println("未启用 SubAgent 任务调度器。")
+		return
+	}
+	records := scheduler.RecentTasks(limit)
+	if len(records) == 0 {
+		fmt.Println("暂无已执行的 SubAgent 任务记录。")
+		return
+	}
+	fmt.Printf("最近 SubAgent 任务记录（共 %d 条 | 默认并发上限=%d）：\n", len(records), scheduler.MaxConcurrency)
+	for _, rec := range records {
+		status := "OK"
+		if !rec.Success {
+			status = "ERR"
+		}
+		fmt.Printf("  - [%s] id=%s role=%s allow_write=%v tokens=%d duration=%dms task=%q\n",
+			status, rec.ID, rec.Role, rec.AllowWrite, rec.Usage.TotalTokens, rec.DurationMs, truncateRunes(rec.Task, 60))
+	}
 }
 
 func printPlugins(pm *PluginManager) {
@@ -303,6 +348,7 @@ type cliOptions struct {
 	resume           bool
 	traceEvents      bool
 	noDefaultPlugins bool
+	mcpDemoServer    bool
 	showHelp         bool
 	workspace        string
 	baseURL          string
@@ -310,6 +356,8 @@ type cliOptions struct {
 	sessionID        string
 	sessionDir       string
 	hooksPath        string
+	mcpConfigPath    string
+	maxConcurrency   int
 	timeoutSec       int
 	maxRetries       int
 	maxContextTokens int
@@ -317,11 +365,12 @@ type cliOptions struct {
 	words            []string
 }
 
-const usageLine = "go run . [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--hooks <file>] [--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
+const usageLine = "go run . [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--hooks <file>] [--mcp-config <file>] [--max-concurrency <n>] [--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
 
 func parseCLIArgs(args []string) (cliOptions, error) {
 	opts := cliOptions{
 		workspace:        ".",
+		maxConcurrency:   defaultMaxConcurrency,
 		timeoutSec:       defaultTimeoutSeconds,
 		maxRetries:       defaultMaxRetries,
 		maxContextTokens: defaultMaxContextTokens,
@@ -344,6 +393,8 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 			opts.traceEvents = true
 		case arg == "--no-default-plugins":
 			opts.noDefaultPlugins = true
+		case arg == "--mcp-demo-server":
+			opts.mcpDemoServer = true
 		case arg == "--hooks":
 			if i+1 >= len(args) {
 				return cliOptions{}, errors.New("--hooks 需要提供 Hook 配置文件路径")
@@ -352,6 +403,36 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 			opts.hooksPath = args[i]
 		case strings.HasPrefix(arg, "--hooks="):
 			opts.hooksPath = strings.TrimPrefix(arg, "--hooks=")
+		case arg == "--mcp-config":
+			if i+1 >= len(args) {
+				return cliOptions{}, errors.New("--mcp-config 需要提供 MCP 配置文件路径")
+			}
+			i++
+			opts.mcpConfigPath = args[i]
+		case strings.HasPrefix(arg, "--mcp-config="):
+			opts.mcpConfigPath = strings.TrimPrefix(arg, "--mcp-config=")
+		case arg == "--max-concurrency":
+			if i+1 >= len(args) {
+				return cliOptions{}, errors.New("--max-concurrency 需要提供 1~5 之间的整数")
+			}
+			i++
+			v, err := parsePositiveIntFlag("--max-concurrency", args[i], false)
+			if err != nil {
+				return cliOptions{}, err
+			}
+			if v > maxAllowedConcurrency {
+				return cliOptions{}, fmt.Errorf("--max-concurrency 不能超过 %d", maxAllowedConcurrency)
+			}
+			opts.maxConcurrency = v
+		case strings.HasPrefix(arg, "--max-concurrency="):
+			v, err := parsePositiveIntFlag("--max-concurrency", strings.TrimPrefix(arg, "--max-concurrency="), false)
+			if err != nil {
+				return cliOptions{}, err
+			}
+			if v > maxAllowedConcurrency {
+				return cliOptions{}, fmt.Errorf("--max-concurrency 不能超过 %d", maxAllowedConcurrency)
+			}
+			opts.maxConcurrency = v
 		case arg == "--base-url":
 			if i+1 >= len(args) {
 				return cliOptions{}, errors.New("--base-url 需要提供服务地址")
@@ -491,6 +572,9 @@ func run(args []string) error {
 		fmt.Println(usageLine)
 		return nil
 	}
+	if opts.mcpDemoServer {
+		return serveDemoMcpStdio(os.Stdin, os.Stdout)
+	}
 
 	realWorkspace, err := resolveWorkspaceRoot(opts.workspace)
 	if err != nil {
@@ -590,12 +674,25 @@ func run(args []string) error {
 	if loadedHooksPath != "" {
 		fmt.Printf("已加载外部 Shell Hooks：%s（共 %d 条规则）\n", loadedHooksPath, hooksCount)
 	}
-	client.ExtraTools = pluginManager.ExtraToolDefs()
+
+	mcpManager := NewMcpManager(realWorkspace)
+	defer func() { _ = mcpManager.Close() }()
+	loadedMcpPath, mcpCfg, mcpFound, err := LoadMcpConfigAutoOrExplicit(realWorkspace, opts.mcpConfigPath)
+	if err != nil {
+		return err
+	}
+	if mcpFound {
+		if err := mcpManager.ConnectConfig(mcpCfg); err != nil {
+			return err
+		}
+		mcpToolCount := mcpManager.RegisterTools(pluginManager)
+		fmt.Printf("已加载 MCP 配置：%s（连接 %d 个服务，注册 %d 个工具）\n",
+			loadedMcpPath, len(mcpManager.Servers()), mcpToolCount)
+	}
 
 	agent := Agent{
 		Protocol:         protocol,
 		Model:            client.Model,
-		Complete:         client.Complete,
 		WorkspaceRoot:    realWorkspace,
 		Approver:         approver,
 		AuditLogger:      auditLogger,
@@ -606,6 +703,14 @@ func run(args []string) error {
 		Hooks:            hookRegistry,
 		Plugins:          pluginManager,
 	}
+	runner := NewSubAgentRunner(&agent, &client)
+	scheduler := NewTaskScheduler(runner, opts.maxConcurrency)
+	pluginManager.Register(SubAgentPlugin{Scheduler: scheduler})
+
+	// 在所有插件、MCP 工具与 SubAgent 编排工具注册完成后，再把自定义工具列表同步给 SDK 客户端。
+	client.ExtraTools = pluginManager.ExtraToolDefs()
+	agent.Complete = client.Complete
+
 	if loadedSession != nil {
 		agent.ApplySession(*loadedSession)
 		fmt.Printf("已恢复会话 %s（消息 %d 条，已压缩 %d 次）。\n", loadedSession.SessionID, len(loadedSession.History), loadedSession.Compactions)
@@ -633,7 +738,7 @@ func run(args []string) error {
 		}
 	}
 	fmt.Printf("多轮对话（%s，模型：%s，会话：%s，工作目录：%s）\n", protocol, client.Model, agent.SessionID, realWorkspace)
-	fmt.Println("命令：/usage 用量与预算 | /plugins 插件与Hook | /events 事件时间线 | /compact 压缩上下文 | /save 保存 | /sessions 列表 | /load <id> 加载 | /reset 重置 | /exit 退出")
+	fmt.Println("命令：/usage 用量与预算 | /mcp MCP服务与工具 | /tasks 子任务历史 | /plugins 插件与Hook | /events 事件时间线 | /compact 压缩上下文 | /save 保存 | /sessions 列表 | /load <id> 加载 | /reset 重置 | /exit 退出")
 	for {
 		fmt.Print("你> ")
 		if !scanner.Scan() {
@@ -645,6 +750,10 @@ func run(args []string) error {
 			return nil
 		case line == "/usage":
 			printUsage(&agent)
+		case line == "/mcp":
+			printMcpStatus(mcpManager)
+		case line == "/tasks":
+			printTasks(scheduler, 20)
 		case line == "/plugins":
 			printPlugins(pluginManager)
 		case line == "/events":
@@ -700,6 +809,13 @@ func run(args []string) error {
 }
 
 func main() {
+	if os.Getenv("GO_AGENT_MCP_DEMO_SERVER") == "1" {
+		if err := serveDemoMcpStdio(os.Stdin, os.Stdout); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Args[1:]); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

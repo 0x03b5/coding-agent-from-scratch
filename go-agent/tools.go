@@ -181,6 +181,22 @@ func findTool(name string) (ToolDef, bool) {
 	return ToolDef{}, false
 }
 
+// readOnlyToolDefs 返回只读内置工具集合（供默认只读模式的 SubAgent 使用）。
+func readOnlyToolDefs() []ToolDef {
+	defs := make([]ToolDef, 0, 3)
+	for _, def := range allTools {
+		if def.Risk == RiskReadOnly {
+			defs = append(defs, def)
+		}
+	}
+	return defs
+}
+
+// workspaceToolDefs 返回全部 6 个内置工作区工具副本（供开启 allow_write 的 SubAgent 使用）。
+func workspaceToolDefs() []ToolDef {
+	return slices.Clone(allTools)
+}
+
 // summarizeCall 生成简短的中文操作摘要，用于权限审批提示。
 func summarizeCall(call Call) string {
 	switch call.Name {
@@ -190,7 +206,22 @@ func summarizeCall(call Call) string {
 		return fmt.Sprintf("编辑文件 %s", str(call.Args["path"]))
 	case "shell":
 		return fmt.Sprintf("执行命令: %s", str(call.Args["command"]))
+	case "delegate_task":
+		role := str(call.Args["role"])
+		if role == "" {
+			role = "research"
+		}
+		return fmt.Sprintf("委派子智能体 [%s]: %s", role, truncateRunes(str(call.Args["task"]), 60))
+	case "run_parallel_tasks":
+		count := 0
+		if rawTasks, ok := objectSlice(call.Args["tasks"]); ok {
+			count = len(rawTasks)
+		}
+		return fmt.Sprintf("并发调度 %d 个子任务", count)
 	default:
+		if strings.HasPrefix(call.Name, "mcp__") {
+			return fmt.Sprintf("调用 MCP 工具 %s", call.Name)
+		}
 		if p := str(call.Args["path"]); p != "" {
 			return fmt.Sprintf("%s(%s)", call.Name, p)
 		}

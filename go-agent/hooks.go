@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -70,8 +72,9 @@ type BeforeToolHook func(ToolHookContext) HookDecision
 // AfterToolHook 在工具执行后、返回模型前调用，可用于脱敏、审计或改写输出文本。
 type AfterToolHook func(ToolAfterContext) string
 
-// HookRegistry 集中管理所有已注册的 beforeTool 与 afterTool Hook（按注册顺序串行执行）。
+// HookRegistry 集中管理所有已注册的 beforeTool 与 afterTool Hook（按注册顺序串行执行，支持并发只读访问）。
 type HookRegistry struct {
+	mu         sync.RWMutex
 	beforeTool []BeforeToolHook
 	afterTool  []AfterToolHook
 }
@@ -86,7 +89,9 @@ func (r *HookRegistry) AddBeforeTool(hook BeforeToolHook) {
 	if r == nil || hook == nil {
 		return
 	}
+	r.mu.Lock()
 	r.beforeTool = append(r.beforeTool, hook)
+	r.mu.Unlock()
 }
 
 // AddAfterTool 注册一个后置工具 Hook。
@@ -94,7 +99,9 @@ func (r *HookRegistry) AddAfterTool(hook AfterToolHook) {
 	if r == nil || hook == nil {
 		return
 	}
+	r.mu.Lock()
 	r.afterTool = append(r.afterTool, hook)
+	r.mu.Unlock()
 }
 
 // BeforeToolCount 返回已注册的前置 Hook 数量。
@@ -102,6 +109,8 @@ func (r *HookRegistry) BeforeToolCount() int {
 	if r == nil {
 		return 0
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return len(r.beforeTool)
 }
 
@@ -110,6 +119,8 @@ func (r *HookRegistry) AfterToolCount() int {
 	if r == nil {
 		return 0
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return len(r.afterTool)
 }
 
@@ -118,10 +129,16 @@ func (r *HookRegistry) AfterToolCount() int {
 func (r *HookRegistry) RunBeforeTool(ctx ToolHookContext) (ToolHookContext, HookDecision) {
 	current := ctx
 	current.Args = cloneObject(ctx.Args)
-	if r == nil || len(r.beforeTool) == 0 {
+	if r == nil {
 		return current, AllowHook()
 	}
-	for _, hook := range r.beforeTool {
+	r.mu.RLock()
+	hooks := slices.Clone(r.beforeTool)
+	r.mu.RUnlock()
+	if len(hooks) == 0 {
+		return current, AllowHook()
+	}
+	for _, hook := range hooks {
 		decision := hook(current)
 		if decision.Args != nil {
 			current.Args = cloneObject(decision.Args)
@@ -136,10 +153,16 @@ func (r *HookRegistry) RunBeforeTool(ctx ToolHookContext) (ToolHookContext, Hook
 // RunAfterTool 按注册顺序依次执行所有 afterTool Hook，将前一个 Hook 的输出传递给下一个 Hook。
 func (r *HookRegistry) RunAfterTool(ctx ToolAfterContext) string {
 	current := ctx
-	if r == nil || len(r.afterTool) == 0 {
+	if r == nil {
 		return current.Output
 	}
-	for _, hook := range r.afterTool {
+	r.mu.RLock()
+	hooks := slices.Clone(r.afterTool)
+	r.mu.RUnlock()
+	if len(hooks) == 0 {
+		return current.Output
+	}
+	for _, hook := range hooks {
 		current.Output = hook(current)
 	}
 	return current.Output
