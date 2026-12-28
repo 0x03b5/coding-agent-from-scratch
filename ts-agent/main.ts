@@ -1,8 +1,11 @@
 import { access, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface as createLineInterface } from 'node:readline';
 import { createInterface, type Interface } from 'node:readline/promises';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { AcpServer } from './acp.ts';
 import {
   Agent,
   createJsonlAuditLogger,
@@ -54,6 +57,7 @@ import {
 
 export type CliOptions = {
   help: boolean;
+  acp: boolean;
   stream: boolean;
   local: boolean;
   interactive: boolean;
@@ -77,7 +81,7 @@ export type CliOptions = {
 };
 
 export const HELP_TEXT =
-  'node main.ts [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] ' +
+  'node main.ts [--acp] [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] ' +
   '[--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] ' +
   '[--max-context-tokens <n>] [--hooks <file>] [--mcp-config <file>] [--max-concurrency <n>] ' +
   '[--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <seconds>] ' +
@@ -249,6 +253,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
   if (args.includes('--help') || args.includes('-h')) {
     return {
       help: true,
+      acp: false,
       stream: true,
       local: false,
       interactive: false,
@@ -265,6 +270,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
     };
   }
 
+  let acp = false;
   let stream = true;
   let local = false;
   let interactive = false;
@@ -291,7 +297,9 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
     if (arg === undefined) {
       continue;
     }
-    if (arg === '--no-stream') {
+    if (arg === '--acp') {
+      acp = true;
+    } else if (arg === '--no-stream') {
       stream = false;
     } else if (arg === '--local') {
       local = true;
@@ -455,6 +463,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
 
   return {
     help: false,
+    acp,
     stream,
     local,
     interactive,
@@ -700,9 +709,189 @@ async function runOfflineDemo(): Promise<void> {
     for (const event of timeline) {
       console.log('  ' + formatAgentEvent(event));
     }
+
+    await runAcpLoopbackDemo(demoDir);
   } finally {
     await mcpManager.closeAll();
     await rm(demoDir, { recursive: true, force: true });
+  }
+}
+
+// Stage 7 ACP 回环演示：基于内存 PassThrough 管道运行完整 AcpServer 协议流程
+// （initialize -> session/new -> session/prompt + 流式分片 + 双向权限审批 -> session/list -> session/load -> session/close）。
+async function runAcpLoopbackDemo(workspaceDir: string): Promise<void> {
+  console.log('\nStage 7 ACP v1 回环演示（PassThrough stdio JSON-RPC 2.0）>');
+
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const stderrSink = new PassThrough();
+
+  const server = new AcpServer({
+    input: clientToServer,
+    output: serverToClient,
+    stderr: stderrSink,
+    protocol: 'chat',
+    defaultWorkspace: workspaceDir,
+    sessionDir: path.join(workspaceDir, '.agent', 'acp-demo-sessions'),
+    modelName: 'demo-acp-offline',
+    createModel: () => {
+      let step = 0;
+      return async (history, emit) => {
+        step++;
+        if (step === 1) {
+          emit?.('准备写入 ACP 演示文件...');
+          return {
+            text: '准备写入 ACP 演示文件...',
+            calls: [
+              {
+                id: 'acp-call-1',
+                name: 'write_file',
+                args: { path: 'acp-demo.txt', content: 'Hello from Stage 7 ACP Server!\n' },
+              },
+            ],
+            items: [{ role: 'assistant', content: '准备写入 ACP 演示文件...' }],
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+            durationMs: 10,
+          };
+        }
+        const toolResult = String(history.at(-1)?.content ?? '');
+        const finalText = `已完成写入：${toolResult}`;
+        emit?.('已完成写入：');
+        emit?.(toolResult);
+        return {
+          text: finalText,
+          calls: [],
+          items: [{ role: 'assistant', content: finalText }],
+          usage: { inputTokens: 110, outputTokens: 24, totalTokens: 134 },
+          durationMs: 12,
+        };
+      };
+    },
+  });
+
+  const serverDone = server.start();
+
+  const pendingClientResponses = new Map<
+    number,
+    { resolve: (msg: Record<string, unknown>) => void }
+  >();
+  let nextClientId = 0;
+  const streamedChunks: string[] = [];
+  const replayedChunks: string[] = [];
+  let inLoadPhase = false;
+  let permissionAsked = '';
+
+  const rl = createLineInterface({ input: serverToClient, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return;
+    }
+    const msg = JSON.parse(trimmed) as Record<string, unknown>;
+
+    // 1. Agent -> Client 双向权限审批请求（session/request_permission）
+    if (msg.method === 'session/request_permission' && typeof msg.id === 'number') {
+      const params = msg.params as { toolCall?: { title?: string } };
+      permissionAsked = params.toolCall?.title ?? 'unknown';
+      clientToServer.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
+        }) + '\n',
+      );
+      return;
+    }
+
+    // 2. Agent -> Client 流式通知（session/update）
+    if (msg.method === 'session/update') {
+      const params = msg.params as { update?: Record<string, unknown> };
+      const update = params.update ?? {};
+      const kind = String(update.sessionUpdate ?? '');
+      if (kind === 'agent_message_chunk' || kind === 'user_message_chunk') {
+        const content = update.content as { text?: string } | undefined;
+        const text = content?.text ?? '';
+        if (inLoadPhase) {
+          replayedChunks.push(`${kind}: ${text}`);
+        } else {
+          streamedChunks.push(text);
+        }
+      } else if (kind === 'tool_call') {
+        console.log(
+          `  [update] tool_call id=${String(update.toolCallId)} kind=${String(update.kind)} title="${String(update.title)}"`,
+        );
+      } else if (kind === 'tool_call_update') {
+        console.log(
+          `  [update] tool_call_update id=${String(update.toolCallId)} status=${String(update.status)}`,
+        );
+      }
+      return;
+    }
+
+    // 3. 普通 JSON-RPC 响应
+    if (typeof msg.id === 'number') {
+      const entry = pendingClientResponses.get(msg.id);
+      if (entry) {
+        pendingClientResponses.delete(msg.id);
+        entry.resolve(msg);
+      }
+    }
+  });
+
+  const sendClientRequest = (
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const id = ++nextClientId;
+    return new Promise((resolve) => {
+      pendingClientResponses.set(id, { resolve });
+      clientToServer.write(
+        JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n',
+      );
+    });
+  };
+
+  try {
+    const initResp = await sendClientRequest('initialize', { protocolVersion: 1 });
+    const initResult = initResp.result as {
+      protocolVersion: number;
+      agentInfo: { name: string; version: string };
+    };
+    console.log(
+      `  [initialize] protocolVersion=${initResult.protocolVersion} agent=${initResult.agentInfo.name}@${initResult.agentInfo.version}`,
+    );
+
+    const newResp = await sendClientRequest('session/new', { cwd: workspaceDir });
+    const sessionId = (newResp.result as { sessionId: string }).sessionId;
+    console.log(`  [session/new] sessionId=${sessionId}`);
+
+    const promptResp = await sendClientRequest('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: '写入 acp-demo.txt 演示双向权限审批' }],
+    });
+    const stopReason = (promptResp.result as { stopReason: string }).stopReason;
+    console.log(`  [permission] 客户端审批通过: "${permissionAsked}" -> allow_once`);
+    console.log(`  [session/prompt] stopReason=${stopReason} 文本="${streamedChunks.join('')}"`);
+
+    const listResp = await sendClientRequest('session/list', {});
+    const listed = (listResp.result as { sessions: Array<{ sessionId: string; title: string }> })
+      .sessions;
+    console.log(
+      `  [session/list] 共 ${listed.length} 个会话：${listed.map((s) => `${s.sessionId}("${s.title}")`).join(', ')}`,
+    );
+
+    inLoadPhase = true;
+    const loadResp = await sendClientRequest('session/load', { sessionId });
+    console.log(
+      `  [session/load] sessionId=${(loadResp.result as { sessionId: string }).sessionId} 回放消息=${replayedChunks.length} 条`,
+    );
+
+    await sendClientRequest('session/close', { sessionId });
+    console.log(`  [session/close] 已关闭会话 ${sessionId}`);
+  } finally {
+    clientToServer.end();
+    await serverDone;
+    rl.close();
   }
 }
 
@@ -732,6 +921,63 @@ async function main(args: string[]): Promise<void> {
     throw new Error('协议应为 chat、responses 或 anthropic');
   }
   const protocol: Protocol = rawProtocol;
+
+  const sessionDir = opts.sessionDir
+    ? path.resolve(opts.sessionDir)
+    : path.join(workspaceRoot, '.agent', 'sessions');
+  const auditLogger = opts.auditLogPath ? createJsonlAuditLogger(opts.auditLogPath) : undefined;
+  const resolvedClient = resolveClientConfig(protocol, {
+    local: opts.local,
+    timeoutMs: opts.timeoutMs,
+    maxRetries: opts.maxRetries,
+    baseURL: opts.baseURL,
+    model: opts.model,
+  });
+
+  // ACP v1 stdio 服务端模式：严格保证 stdout 仅承载 JSON-RPC 2.0 协议帧，全部状态日志写入 stderr。
+  if (opts.acp) {
+    process.stderr.write(
+      `[acp] ts-agent ACP v1 server 启动（protocol=${protocol}, model=${resolvedClient.model}, workspace=${workspaceRoot}）\n`,
+    );
+    const acpServer = new AcpServer({
+      input: process.stdin,
+      output: process.stdout,
+      stderr: process.stderr,
+      protocol,
+      defaultWorkspace: workspaceRoot,
+      sessionDir,
+      modelName: resolvedClient.model,
+      autoApprove: opts.autoApprove,
+      noDefaultPlugins: opts.noDefaultPlugins,
+      traceEvents: opts.traceEvents,
+      hooksPath: opts.hooksPath,
+      mcpConfigPath: opts.mcpConfigPath,
+      maxConcurrency: opts.maxConcurrency,
+      maxContextTokens: opts.maxContextTokens,
+      auditLogger,
+      createModel: (ctx) =>
+        client(protocol, {
+          local: opts.local,
+          timeoutMs: opts.timeoutMs,
+          maxRetries: opts.maxRetries,
+          baseURL: opts.baseURL,
+          model: opts.model,
+          getTools: ctx.getTools,
+        }),
+      createSubAgentModel: (ctx) =>
+        client(protocol, {
+          local: opts.local,
+          timeoutMs: opts.timeoutMs,
+          maxRetries: opts.maxRetries,
+          baseURL: opts.baseURL,
+          model: opts.model,
+          systemPrompt: ctx.systemPrompt,
+          getTools: () => ctx.tools,
+        }),
+    });
+    await acpServer.start();
+    return;
+  }
 
   // 初始化插件系统与外部声明式 Shell Hooks
   const pluginManager = new PluginManager();
@@ -788,18 +1034,7 @@ async function main(args: string[]): Promise<void> {
     }
   };
 
-  const sessionDir = opts.sessionDir
-    ? path.resolve(opts.sessionDir)
-    : path.join(workspaceRoot, '.agent', 'sessions');
   const sessionStore = new SessionStore(sessionDir);
-  const auditLogger = opts.auditLogPath ? createJsonlAuditLogger(opts.auditLogPath) : undefined;
-  const resolvedClient = resolveClientConfig(protocol, {
-    local: opts.local,
-    timeoutMs: opts.timeoutMs,
-    maxRetries: opts.maxRetries,
-    baseURL: opts.baseURL,
-    model: opts.model,
-  });
 
   // 连接配置的 MCP 服务器（.agent/mcp.json 或 --mcp-config），确保退出时在 finally 中关闭全部子进程。
   const mcpLoaded = await loadWorkspaceMcpConfig(workspaceRoot, opts.mcpConfigPath);

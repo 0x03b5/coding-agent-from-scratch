@@ -58,10 +58,33 @@ export type ApprovalRequest = {
   risk: ToolRisk;
   summary: string;
   args: Item;
+  callId?: string;
+  signal?: AbortSignal;
 };
 export type ApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
 // 相当于 Java 的 Function<ApprovalRequest, ApprovalDecision>（支持同步或异步返回）。
 export type Approver = (request: ApprovalRequest) => ApprovalDecision | Promise<ApprovalDecision>;
+
+/**
+ * 取消错误：当调用方通过 AbortSignal 主动中断当前回合（如 ACP session/cancel）时抛出。
+ * 相当于 Java 中的 CancellationException / InterruptedException，触发本轮未提交状态完整回滚。
+ */
+export class TurnCancelledError extends Error {
+  constructor(message = '本轮对话已取消') {
+    super(message);
+    this.name = 'TurnCancelledError';
+  }
+}
+
+/**
+ * 达到单轮最大模型调用步数上限时抛出（ACP 中映射为 stopReason: 'max_turn_requests'）。
+ */
+export class MaxStepsError extends Error {
+  constructor(maxSteps: number) {
+    super(`已达到 ${maxSteps} 次模型调用上限`);
+    this.name = 'MaxStepsError';
+  }
+}
 
 // 结构化工具审计事件：每次工具调用（无论自动放行、Hook 拦截、审批通过或拒绝）都会记录。
 export type AuditDecision = ApprovalDecision | 'auto' | 'blocked_by_hook';
@@ -122,6 +145,48 @@ function emptyUsage(): SessionUsage {
   };
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new TurnCancelledError();
+  }
+}
+
+/**
+ * 将异步操作与 AbortSignal 竞态组合，保证取消信号到达时立即唤醒等待并清理监听器。
+ */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new TurnCancelledError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new TurnCancelledError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function clipToolOutput(text: string, maxChars = 1500): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return text.slice(0, maxChars) + '…（已截断）';
+}
+
 function formatToolResult(protocol: Protocol, callId: string, text: string, failed: boolean): Item {
   switch (protocol) {
     case 'chat':
@@ -139,6 +204,7 @@ export class Agent {
   private readonly protocol: Protocol;
   private readonly complete: Complete;
   private readonly workspaceRoot: string;
+  private readonly hasExplicitWorkspace: boolean;
   private readonly approver: Approver;
   private readonly auditLogger?: AuditLogger;
   private readonly sessionStore?: SessionStore;
@@ -180,6 +246,7 @@ export class Agent {
 
     this.protocol = protocol;
     this.complete = complete;
+    this.hasExplicitWorkspace = options.workspaceRoot !== undefined;
     this.workspaceRoot = options.workspaceRoot ?? '.';
     this.approver = options.approver ?? defaultApprover;
     this.auditLogger = options.auditLogger;
@@ -212,6 +279,10 @@ export class Agent {
 
   getSessionId(): string {
     return this.sessionId;
+  }
+
+  getWorkspaceRoot(): string {
+    return this.workspaceRoot;
   }
 
   getHistory(): readonly Item[] {
@@ -257,7 +328,7 @@ export class Agent {
   }
 
   private buildRecord(history: readonly Item[], usage: SessionUsage, compactions: number): SessionRecord {
-    return {
+    const record: SessionRecord = {
       version: SESSION_SCHEMA_VERSION,
       sessionId: this.sessionId,
       protocol: this.protocol,
@@ -268,6 +339,10 @@ export class Agent {
       usage: { ...usage },
       compactions,
     };
+    if (this.hasExplicitWorkspace) {
+      record.cwd = path.resolve(this.workspaceRoot);
+    }
+    return record;
   }
 
   toSessionRecord(): SessionRecord {
@@ -361,9 +436,10 @@ export class Agent {
     }
   }
 
-  private async runToolCalls(calls: Call[], step: number): Promise<Item[]> {
+  private async runToolCalls(calls: Call[], step: number, signal?: AbortSignal): Promise<Item[]> {
     const items: Item[] = [];
     for (const call of calls) {
+      throwIfAborted(signal);
       const summary = summarizeToolCall(call);
       if (this.allowedTools && !this.allowedTools.has(call.name)) {
         const message = '当前 Agent 未授权使用工具：' + call.name;
@@ -391,6 +467,7 @@ export class Agent {
           durationMs: 0,
           error: true,
           reason: message,
+          outputPreview: message,
         });
         items.push(formatToolResult(this.protocol, call.id, message, true));
         continue;
@@ -426,6 +503,7 @@ export class Agent {
           durationMs: 0,
           error: true,
           reason: message,
+          outputPreview: message,
         });
         items.push(formatToolResult(this.protocol, call.id, message, true));
         continue;
@@ -448,6 +526,7 @@ export class Agent {
         risk: definition.risk,
         args: call.args,
       });
+      throwIfAborted(signal);
       if (hookDecision.block) {
         const message = `Hook 拦截了本次工具调用（${call.name}）：${hookDecision.reason}`;
         await this.logAudit({
@@ -467,6 +546,7 @@ export class Agent {
           durationMs: 0,
           error: true,
           reason: hookDecision.reason,
+          outputPreview: message,
         });
         items.push(formatToolResult(this.protocol, call.id, message, true));
         continue;
@@ -484,12 +564,21 @@ export class Agent {
         if (this.sessionApproved.has(call.name)) {
           decision = 'allow_session';
         } else {
-          decision = await this.approver({
-            toolName: call.name,
-            risk: definition.risk,
-            summary: effectiveSummary,
-            args: effectiveCall.args,
-          });
+          throwIfAborted(signal);
+          decision = await raceWithAbort(
+            Promise.resolve(
+              this.approver({
+                toolName: call.name,
+                risk: definition.risk,
+                summary: effectiveSummary,
+                args: effectiveCall.args,
+                callId: call.id,
+                signal,
+              }),
+            ),
+            signal,
+          );
+          throwIfAborted(signal);
           if (decision === 'allow_session') {
             this.sessionApproved.add(call.name);
           } else if (decision !== 'allow_once') {
@@ -511,6 +600,7 @@ export class Agent {
               durationMs: 0,
               error: true,
               reason: message,
+              outputPreview: message,
             });
             items.push(formatToolResult(this.protocol, call.id, message, true));
             continue;
@@ -518,7 +608,8 @@ export class Agent {
         }
       }
 
-      // 4. 执行内置工具或插件自定义工具
+      // 4. 执行内置工具或插件自定义工具（执行前后均检查取消信号）
+      throwIfAborted(signal);
       const startedAt = Date.now();
       let text: string;
       let failed = false;
@@ -527,11 +618,15 @@ export class Agent {
           ? await customTool.execute(effectiveCall.args, this.workspaceRoot)
           : await executeTool(effectiveCall, this.workspaceRoot);
       } catch (error) {
+        if (error instanceof TurnCancelledError) {
+          throw error;
+        }
         const detail = error instanceof Error ? error.message : String(error);
         text = '工具执行失败：' + detail;
         failed = true;
       }
       const durationMs = Date.now() - startedAt;
+      throwIfAborted(signal);
 
       // 5. 串行执行 afterTool Hook（检查、脱敏或改写输出）
       text = await this.hookRegistry.runAfterTool({
@@ -544,6 +639,7 @@ export class Agent {
         error: failed,
         durationMs,
       });
+      throwIfAborted(signal);
 
       await this.logAudit({
         timestamp: new Date().toISOString(),
@@ -562,6 +658,7 @@ export class Agent {
         durationMs,
         error: failed,
         outputLength: text.length,
+        outputPreview: clipToolOutput(text),
       });
       items.push(formatToolResult(this.protocol, call.id, text, failed));
     }
@@ -572,15 +669,24 @@ export class Agent {
     return items;
   }
 
-  async send(question: string, emit?: Emit): Promise<string> {
+  async send(question: string, emit?: Emit, signal?: AbortSignal): Promise<string> {
     if (!question.trim()) {
       throw new Error('问题不能为空');
     }
+    throwIfAborted(signal);
     this.eventBus.publish('turn_start', this.sessionId, 0, { question });
+
+    const guardedEmit: Emit | undefined = emit
+      ? (part) => {
+          if (!signal?.aborted) {
+            emit(part);
+          }
+        }
+      : undefined;
 
     let currentStep = 0;
     try {
-      // 在副本上推进本轮状态：若任意步骤失败，内存历史/用量/压缩计数及磁盘会话都不会被污染。
+      // 在副本上推进本轮状态：若任意步骤失败或被取消，内存历史/用量/压缩计数及磁盘会话都不会被污染。
       let pending: Item[] = [...this.history, { role: 'user', content: question }];
       const pendingUsage: SessionUsage = { ...this.sessionUsage };
       this.activePendingUsage = pendingUsage;
@@ -588,9 +694,14 @@ export class Agent {
 
       const autoCompactThreshold = Math.floor(this.maxContextTokens * this.compactRatio);
       if (estimateTokens(pending) >= autoCompactThreshold) {
-        const compacted = await compactHistory(pending, this.complete, {
-          keepRecentTurns: this.keepRecentTurns,
-        });
+        throwIfAborted(signal);
+        const compacted = await raceWithAbort(
+          compactHistory(pending, this.complete, {
+            keepRecentTurns: this.keepRecentTurns,
+          }),
+          signal,
+        );
+        throwIfAborted(signal);
         if (compacted.result.compacted) {
           pending = compacted.history;
           pendingCompactions += 1;
@@ -611,6 +722,7 @@ export class Agent {
       }
 
       for (let step = 0; step < this.maxSteps; step++) {
+        throwIfAborted(signal);
         currentStep = step + 1;
         this.eventBus.publish('llm_request', this.sessionId, currentStep, {
           protocol: this.protocol,
@@ -619,8 +731,10 @@ export class Agent {
         });
 
         const startedAt = Date.now();
-        // await 等待本次模型调用完成；等待期间通过 emit 实时接收流式文字。
-        const reply = await this.complete(pending, emit);
+        // await 等待本次模型调用完成；等待期间通过 guardedEmit 实时接收流式文字，并支持 AbortSignal 中断。
+        const reply = await raceWithAbort(this.complete(pending, guardedEmit), signal);
+        throwIfAborted(signal);
+
         const latencyMs = reply.durationMs ?? (Date.now() - startedAt);
         pendingUsage.requests += 1;
         pendingUsage.totalLatencyMs += latencyMs;
@@ -644,6 +758,7 @@ export class Agent {
           if (!reply.text.trim()) {
             throw new Error('模型回复为空');
           }
+          throwIfAborted(signal);
           if (this.sessionStore) {
             await this.sessionStore.save(
               this.buildRecord(pending, pendingUsage, pendingCompactions),
@@ -663,14 +778,17 @@ export class Agent {
           break;
         }
 
-        const results = await this.runToolCalls(reply.calls, currentStep);
+        const results = await this.runToolCalls(reply.calls, currentStep, signal);
+        throwIfAborted(signal);
         pending.push(...results);
       }
-      throw new Error(`已达到 ${this.maxSteps} 次模型调用上限`);
+      throw new MaxStepsError(this.maxSteps);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
+      const cancelled = error instanceof TurnCancelledError;
       this.eventBus.publish('turn_end', this.sessionId, currentStep, {
         success: false,
+        cancelled,
         steps: currentStep,
         error: detail,
       });

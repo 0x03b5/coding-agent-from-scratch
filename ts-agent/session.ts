@@ -12,6 +12,7 @@ export type SessionRecord = {
   sessionId: string;
   protocol: Protocol;
   model: string;
+  cwd?: string;
   createdAt: string;
   updatedAt: string;
   history: Item[];
@@ -107,7 +108,7 @@ function parseSessionRecord(raw: string, expectedFile: string): SessionRecord {
     throw new Error(`会话文件 compactions 字段无效：${expectedFile}`);
   }
 
-  return {
+  const record: SessionRecord = {
     version: SESSION_SCHEMA_VERSION,
     sessionId: data.sessionId,
     protocol: data.protocol,
@@ -124,6 +125,10 @@ function parseSessionRecord(raw: string, expectedFile: string): SessionRecord {
     },
     compactions: data.compactions,
   };
+  if (typeof data.cwd === 'string' && data.cwd.trim().length > 0) {
+    record.cwd = data.cwd;
+  }
+  return record;
 }
 
 /**
@@ -154,21 +159,21 @@ export class SessionStore {
     const targetPath = this.getFilePath(record.sessionId);
     await mkdir(this.dir, { recursive: true });
 
-    const payload = JSON.stringify(
-      {
-        version: SESSION_SCHEMA_VERSION,
-        sessionId: record.sessionId,
-        protocol: record.protocol,
-        model: record.model,
-        createdAt: record.createdAt,
-        updatedAt: record.updatedAt,
-        history: record.history,
-        usage: record.usage,
-        compactions: record.compactions,
-      },
-      null,
-      2,
-    ) + '\n';
+    const dataToSave: Record<string, unknown> = {
+      version: SESSION_SCHEMA_VERSION,
+      sessionId: record.sessionId,
+      protocol: record.protocol,
+      model: record.model,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      history: record.history,
+      usage: record.usage,
+      compactions: record.compactions,
+    };
+    if (record.cwd !== undefined && record.cwd.trim().length > 0) {
+      dataToSave.cwd = record.cwd;
+    }
+    const payload = JSON.stringify(dataToSave, null, 2) + '\n';
 
     const tempPath = path.join(
       this.dir,
