@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Callable
 import copy
+import threading
 from typing import Any
 
 from session import utc_now_iso
@@ -15,6 +16,8 @@ EVENT_TOOL_BEFORE = "tool_before"
 EVENT_TOOL_AFTER = "tool_after"
 EVENT_COMPACTION = "compaction"
 EVENT_TURN_END = "turn_end"
+EVENT_SUBAGENT_START = "subagent_start"
+EVENT_SUBAGENT_END = "subagent_end"
 
 ALL_EVENT_TYPES = (
     EVENT_TURN_START,
@@ -24,6 +27,8 @@ ALL_EVENT_TYPES = (
     EVENT_TOOL_AFTER,
     EVENT_COMPACTION,
     EVENT_TURN_END,
+    EVENT_SUBAGENT_START,
+    EVENT_SUBAGENT_END,
 )
 
 DEFAULT_EVENT_BUFFER_SIZE = 50
@@ -73,12 +78,14 @@ Unsubscribe = Callable[[], None]
 
 
 class EventBus:
-    """同步内存事件总线（类似轻量化 Spring ApplicationEventPublisher）：支持环形缓冲与错误隔离。"""
+    """线程安全的同步内存事件总线（类似 Java synchronized / ReentrantLock 保护的发布订阅器）。"""
 
     def __init__(self, max_buffer_size: int = DEFAULT_EVENT_BUFFER_SIZE) -> None:
         if max_buffer_size < 1:
             raise ValueError("max_buffer_size 必须大于等于 1")
         self.max_buffer_size = max_buffer_size
+        # Stage 6 支持并发 SubAgent 共享同一 EventBus，使用互斥锁保护缓冲与订阅表。
+        self._lock = threading.Lock()
         # deque(maxlen=N) 天然实现固定容量环形缓冲区，超出时自动淘汰最旧事件。
         self._buffer: deque[AgentEvent] = deque(maxlen=max_buffer_size)
         self._subscribers: list[tuple[int, EventListener]] = []
@@ -86,20 +93,23 @@ class EventBus:
 
     def subscribe(self, listener: EventListener) -> Unsubscribe:
         """注册订阅者并返回幂等的取消订阅函数。"""
-        token = self._next_token
-        self._next_token += 1
-        self._subscribers.append((token, listener))
+        with self._lock:
+            token = self._next_token
+            self._next_token += 1
+            self._subscribers.append((token, listener))
 
         def unsubscribe() -> None:
-            self._subscribers = [(item_id, fn) for item_id, fn in self._subscribers if item_id != token]
+            with self._lock:
+                self._subscribers = [(item_id, fn) for item_id, fn in self._subscribers if item_id != token]
 
         return unsubscribe
 
     def publish(self, event: AgentEvent) -> None:
-        """同步分发事件：先写入环形缓冲，再依次通知订阅者并隔离订阅者内部异常。"""
-        self._buffer.append(event)
-        # 对订阅者列表拍快照，避免回调内部动态 subscribe / unsubscribe 引发遍历异常。
-        snapshot = list(self._subscribers)
+        """同步分发事件：先在锁内写入环形缓冲并拍订阅者快照，再在锁外依次通知避免死锁。"""
+        with self._lock:
+            self._buffer.append(event)
+            # 对订阅者列表拍快照，避免回调内部动态 subscribe / unsubscribe 引发遍历异常或锁重入。
+            snapshot = list(self._subscribers)
         for _token, listener in snapshot:
             try:
                 listener(event)
@@ -129,19 +139,25 @@ class EventBus:
         """按时间正序返回最近最多 limit 条事件（默认 20 条，上限受环形缓冲容量约束）。"""
         if limit <= 0:
             return []
-        events = list(self._buffer)
+        with self._lock:
+            events = list(self._buffer)
         return events[-limit:]
 
     def clear_events(self) -> None:
-        self._buffer.clear()
+        with self._lock:
+            self._buffer.clear()
 
     def subscriber_count(self) -> int:
-        return len(self._subscribers)
+        with self._lock:
+            return len(self._subscribers)
 
     def __repr__(self) -> str:
+        with self._lock:
+            buffered = len(self._buffer)
+            subscribers = len(self._subscribers)
         return (
             f"EventBus(max_buffer_size={self.max_buffer_size}, "
-            f"buffered={len(self._buffer)}, subscribers={len(self._subscribers)})"
+            f"buffered={buffered}, subscribers={subscribers})"
         )
 
 
@@ -179,6 +195,22 @@ def format_event_line(event: AgentEvent) -> str:
         parts.append(f"tokens={data.get('before_tokens', 0)}->{data.get('after_tokens', 0)}")
     elif event.event_type == EVENT_TURN_END:
         parts.append(f"success={data.get('success', True)}")
+        if data.get("error"):
+            parts.append(f"error={data['error']}")
+    elif event.event_type == EVENT_SUBAGENT_START:
+        if data.get("task_id"):
+            parts.append(f"task={data['task_id']}")
+        if data.get("role"):
+            parts.append(f"role={data['role']}")
+        parts.append(f"allow_write={data.get('allow_write', False)}")
+    elif event.event_type == EVENT_SUBAGENT_END:
+        if data.get("task_id"):
+            parts.append(f"task={data['task_id']}")
+        if data.get("role"):
+            parts.append(f"role={data['role']}")
+        parts.append(f"success={data.get('success', True)}")
+        parts.append(f"tokens={data.get('total_tokens', 0)}")
+        parts.append(f"duration_ms={data.get('duration_ms', 0)}")
         if data.get("error"):
             parts.append(f"error={data['error']}")
     elif data:

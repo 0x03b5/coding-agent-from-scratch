@@ -99,18 +99,28 @@ class PluginContext:
 
 
 class PluginManager:
-    """插件管理器：协调 EventBus、HookRegistry 与插件自定义工具注册表。"""
+    """插件管理器：协调 EventBus、HookRegistry 与插件自定义工具注册表（支持工具白名单隔离）。"""
 
     def __init__(
         self,
         event_bus: EventBus | None = None,
         hook_registry: HookRegistry | None = None,
+        allowed_tools: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.event_bus = event_bus if event_bus is not None else EventBus()
         self.hook_registry = hook_registry if hook_registry is not None else HookRegistry()
+        # 当 allowed_tools 非 None 时，仅允许白名单内的工具暴露和执行（用于 SubAgent 只读/防递归隔离）。
+        self._allowed_tools: frozenset[str] | None = (
+            frozenset(allowed_tools) if allowed_tools is not None else None
+        )
         self._records: list[PluginRecord] = []
         self._plugin_names: set[str] = set()
         self._custom_tools: dict[str, tuple[ToolSpec, ToolHandler]] = {}
+
+    def is_tool_allowed(self, name: str) -> bool:
+        if self._allowed_tools is None:
+            return True
+        return name in self._allowed_tools
 
     def _register_custom_tool(self, spec: ToolSpec, handler: ToolHandler) -> None:
         if not spec.name or not spec.name.strip():
@@ -136,13 +146,18 @@ class PluginManager:
         return list(self._records)
 
     def custom_tool_specs(self) -> list[ToolSpec]:
-        return [spec for spec, _handler in self._custom_tools.values()]
+        return [spec for spec, _handler in self._custom_tools.values() if self.is_tool_allowed(spec.name)]
 
     def all_tool_specs(self) -> list[ToolSpec]:
-        """返回内置 6 工具 + 全部插件自定义工具，供 Client 同步发送给模型。"""
-        return list(TOOL_SPECS) + self.custom_tool_specs()
+        """返回内置 6 工具 + 全部插件自定义工具（受 allowed_tools 白名单约束），供 Client 同步发送给模型。"""
+        combined = list(TOOL_SPECS) + [spec for spec, _handler in self._custom_tools.values()]
+        if self._allowed_tools is None:
+            return combined
+        return [spec for spec in combined if spec.name in self._allowed_tools]
 
     def get_tool_spec(self, name: str) -> ToolSpec | None:
+        if not self.is_tool_allowed(name):
+            return None
         builtin = get_builtin_tool_spec(name)
         if builtin is not None:
             return builtin
@@ -150,7 +165,9 @@ class PluginManager:
         return custom[0] if custom is not None else None
 
     def execute_tool(self, name: str, args: dict[str, Any], workspace_root: Path) -> tuple[str, bool]:
-        """优先分发给插件自定义工具，否则回落到内置工具执行器。"""
+        """优先分发给插件自定义工具，否则回落到内置工具执行器；超出白名单直接拒绝。"""
+        if not self.is_tool_allowed(name):
+            return f"当前环境禁止调用工具：{name}", True
         custom = self._custom_tools.get(name)
         if custom is not None:
             handler = custom[1]

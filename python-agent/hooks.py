@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 import subprocess
+import threading
 from typing import Any
 
 DEFAULT_HOOK_TIMEOUT_SECONDS = 5
@@ -137,30 +138,37 @@ AfterToolHook = Callable[[ToolAfterContext], str | None]
 
 
 class HookRegistry:
-    """集中管理所有 before_tool / after_tool 钩子，并按注册顺序串联执行（类似 Servlet Filter Chain）。"""
+    """集中管理所有 before_tool / after_tool 钩子，并按注册顺序串联执行（线程安全，类似 Servlet Filter Chain）。"""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._before_tool: list[tuple[str, BeforeToolHook]] = []
         self._after_tool: list[tuple[str, AfterToolHook]] = []
 
     def add_before_tool(self, hook: BeforeToolHook, name: str = "") -> None:
-        self._before_tool.append((name or "before_tool", hook))
+        with self._lock:
+            self._before_tool.append((name or "before_tool", hook))
 
     def add_after_tool(self, hook: AfterToolHook, name: str = "") -> None:
-        self._after_tool.append((name or "after_tool", hook))
+        with self._lock:
+            self._after_tool.append((name or "after_tool", hook))
 
     @property
     def before_tool_count(self) -> int:
-        return len(self._before_tool)
+        with self._lock:
+            return len(self._before_tool)
 
     @property
     def after_tool_count(self) -> int:
-        return len(self._after_tool)
+        with self._lock:
+            return len(self._after_tool)
 
     def run_before_tool(self, ctx: ToolHookContext) -> HookDecision:
         """依次执行所有 before_tool 钩子：允许修改 args 并向后传递，任一钩子拦截即短路返回。"""
         current_args = copy.deepcopy(ctx.args)
-        for _name, hook in list(self._before_tool):
+        with self._lock:
+            hooks = list(self._before_tool)
+        for _name, hook in hooks:
             step_ctx = ToolHookContext(
                 session_id=ctx.session_id,
                 step=ctx.step,
@@ -180,7 +188,9 @@ class HookRegistry:
     def run_after_tool(self, ctx: ToolAfterContext) -> str:
         """依次执行所有 after_tool 钩子，允许对工具输出做审计、脱敏或改写。"""
         current_output = ctx.output
-        for _name, hook in list(self._after_tool):
+        with self._lock:
+            hooks = list(self._after_tool)
+        for _name, hook in hooks:
             step_ctx = ToolAfterContext(
                 session_id=ctx.session_id,
                 step=ctx.step,
@@ -197,7 +207,10 @@ class HookRegistry:
         return current_output
 
     def __repr__(self) -> str:
-        return f"HookRegistry(before_tool={len(self._before_tool)}, after_tool={len(self._after_tool)})"
+        with self._lock:
+            before_count = len(self._before_tool)
+            after_count = len(self._after_tool)
+        return f"HookRegistry(before_tool={before_count}, after_tool={after_count})"
 
 
 class ShellHookRule:

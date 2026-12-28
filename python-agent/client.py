@@ -94,6 +94,7 @@ class Client:
         max_retries: int = DEFAULT_MAX_RETRIES,
         tool_specs: list[ToolSpec] | None = None,
         tool_provider: Callable[[], list[ToolSpec]] | None = None,
+        system_prompt: str = SYSTEM,
     ) -> None:
         self.protocol = protocol
         self.base_url = base_url
@@ -102,10 +103,31 @@ class Client:
         self.require_tool = require_tool
         self.timeout = timeout
         self.max_retries = max_retries
+        self.system_prompt = system_prompt
         self._tool_specs: list[ToolSpec] | None = list(tool_specs) if tool_specs is not None else None
         self._tool_provider = tool_provider
         self._openai_client: openai.OpenAI | None = None
         self._anthropic_client: anthropic.Anthropic | None = None
+
+    def fork(
+        self,
+        system_prompt: str | None = None,
+        tool_specs: list[ToolSpec] | None = None,
+        tool_provider: Callable[[], list[ToolSpec]] | None = None,
+    ) -> "Client":
+        """基于当前连接配置派生独立子客户端（用于 SubAgent 指定角色提示词与受限工具集）。"""
+        return Client(
+            protocol=self.protocol,
+            base_url=self.base_url,
+            model=self.model,
+            key=self.key,
+            require_tool=False,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+            tool_specs=tool_specs,
+            tool_provider=tool_provider,
+            system_prompt=self.system_prompt if system_prompt is None else system_prompt,
+        )
 
     def set_tool_specs(self, tool_specs: list[ToolSpec] | None) -> None:
         """设置静态工具定义列表（None 表示回退到内置 6 工具）。"""
@@ -236,12 +258,12 @@ class Client:
         return last.get("role") == "user" and isinstance(last.get("content"), str)
 
     def build_params(self, history: list[dict[str, Any]]) -> dict[str, Any]:
-        """构造传给官方 SDK 的请求参数字典（支持内置工具 + 插件动态注册的自定义工具）。"""
+        """构造传给官方 SDK 的请求参数字典（支持内置工具 + 插件/MCP 动态注册的自定义工具）。"""
         specs = self.active_tool_specs()
         if self.protocol == "anthropic":
             params: dict[str, Any] = {
                 "model": self.model,
-                "system": SYSTEM,
+                "system": self.system_prompt,
                 "messages": history,
                 "max_tokens": 2048,
                 "tools": [
@@ -256,7 +278,7 @@ class Client:
         if self.protocol == "responses":
             params = {
                 "model": self.model,
-                "instructions": SYSTEM,
+                "instructions": self.system_prompt,
                 "input": history,
                 "store": False,
                 "include": ["reasoning.encrypted_content"],
@@ -276,7 +298,7 @@ class Client:
 
         params = {
             "model": self.model,
-            "messages": [{"role": "system", "content": SYSTEM}, *history],
+            "messages": [{"role": "system", "content": self.system_prompt}, *history],
             "tools": [
                 {
                     "type": "function",

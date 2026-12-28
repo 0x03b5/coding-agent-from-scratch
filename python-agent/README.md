@@ -1,8 +1,8 @@
 # Python 3.10+ Coding Agent
 
-> **当前分支：`stage-5-events-hooks`（第五阶段：事件总线、插件机制与 Hook 管道）**
+> **当前分支：`stage-6-mcp-subagent`（第六阶段：MCP stdio 客户端、SubAgent 委派与有界并发任务调度）**
 >
-> 在 Stage 4（官方 OpenAI / Anthropic SDK、6 个受控工具、沙箱审批、审计、会话持久化与上下文压缩）的基础上，新增零额外依赖的强类型生命周期事件总线（`events.py`）、前置/后置 Hook 管道与外部声明式 Shell Hook（`hooks.py`），以及可扩展的插件机制与内置安全/脱敏/追踪插件（`plugins.py`）。
+> 在 Stage 5（事件总线、插件机制、前置/后置 Hook 与内置安全/脱敏插件）的基础上，继续保持零新增第三方依赖（仅使用 `openai` / `anthropic` 官方 SDK 与 Python 标准库），新增标准 `stdio` JSON-RPC 2.0 MCP 客户端与工具桥接（`mcp.py`），以及隔离上下文的 SubAgent 委派器与有界并发任务调度器（`subagent.py`）。
 
 ## 分支渐进学习路线
 
@@ -10,170 +10,114 @@
 2. **`stage-2-multi-protocol`**：零依赖手写 `urllib` + SSE 生成器，看清 OpenAI Chat / Responses / Anthropic Messages 三种协议的底层报文。
 3. **`stage-3-tools-approval`**：在零依赖基础上引入 6 个文件/Shell 工具、工作目录沙箱与人工权限审批。
 4. **`stage-4-session-context`**：切换官方 `openai` / `anthropic` SDK，补齐超时重试、用量与 JSONL 审计、本地会话持久化、跨实例恢复与按轮次边界的上下文压缩。
-5. **`stage-5-events-hooks`（当前分支）**：新增 `EventBus`、`HookRegistry` + 外部 `.agent/hooks.json` Shell Hook、`PluginManager` 与内置默认插件（`safety-guard`、`secret-redactor`）及可选事件追踪插件（`console-tracer`），并支持插件动态注册自定义工具同步下发至三种协议。
+5. **`stage-5-events-hooks`**：新增 `EventBus`、`HookRegistry` + 外部 `.agent/hooks.json` Shell Hook、`PluginManager` 与内置默认插件（`safety-guard`、`secret-redactor`）及可选事件追踪插件（`console-tracer`）。
+6. **`stage-6-mcp-subagent`（当前分支）**：新增 `mcp.py`（`stdio` JSON-RPC 2.0 `McpStdioClient` + `McpManager` + `.agent/mcp.json`）与 `subagent.py`（`SubAgentRunner` + `TaskScheduler` + `SubAgentPlugin`），支持远端 MCP 工具无缝接入安全/脱敏/审批/三协议链路，以及隔离只读优先、防递归、可并发的 SubAgent 编排。
 
-## 与上一阶段（`stage-4-session-context`）的区别与强化点
+## 与上一阶段（`stage-5-events-hooks`）的区别与强化点
 
-| 维度 | 上一阶段（`stage-4-session-context`） | `stage-5-events-hooks`（当前分支） |
+| 维度 | 上一阶段（`stage-5-events-hooks`） | `stage-6-mcp-subagent`（当前分支） |
 | --- | --- | --- |
-| 生命周期可观测性 | 仅记录工具级 `AuditEvent` 与会话 `Usage` | 新增 `events.py`（`AgentEvent` + `EventBus`），覆盖 `turn_start` / `llm_request` / `llm_response` / `tool_before` / `tool_after` / `compaction` / `turn_end` 七类事件，带 50 条环形缓冲与订阅者异常隔离 |
-| Pre / Post Hook 管道 | 工具直接进入审批与执行，无前置拦截与后置改写点 | 新增 `hooks.py`（`ToolHookContext` / `ToolAfterContext` / `HookDecision` / `HookRegistry`）：`before_tool` 支持串联改写参数或拦截（跳过审批与执行，审计记录 `blocked_by_hook`）；`after_tool` 支持输出脱敏与变换 |
-| 外部声明式 Shell Hook | 不支持 | 自动加载 `<workspace>/.agent/hooks.json` 或显式 `--hooks <file>`；通过 stdin 传入 JSON，按退出码（`0` 放行/解析 JSON、`2` 拦截、其他错误或超时 fail-open）控制工具执行 |
-| 插件机制与自定义工具 | 工具列表固定为内置 6 个工具 | 新增 `plugins.py`（`AgentPlugin` / `PluginContext` / `PluginManager`），插件可动态注册自定义 `ToolSpec` + Handler、事件监听与 Hook；`Client` 自动将自定义工具同步下发到 Chat / Responses / Anthropic 三协议 |
-| 内置默认安全与脱敏 | 依赖人工审批，开启 `--auto-approve` 后缺少硬护栏，且读取含密钥文件会原样发给模型 | 默认启用 `SafetyGuardPlugin`（拦截 `rm -rf /`、`rm -rf ~`、`mkfs`、`dd if=`、Fork 炸弹及 `.env`/`id_rsa`/`*.pem`/`*.key` 写入，即使 `--auto-approve` 也生效）与 `SecretRedactorPlugin`（返回模型前将常见密钥脱敏为 `[REDACTED]`），可选 `--trace-events` 开启 `ConsoleTracerPlugin` |
-| CLI 与 REPL | 支持会话与压缩相关参数及命令 | 新增 `--hooks`、`--trace-events`、`--no-default-plugins` 参数与 `/plugins`、`/events` 命令；完整保留 Stage 3 / SDK / Stage 4 全部能力，零新增第三方依赖 |
+| 外部工具生态（MCP） | 自定义工具需在 Python 代码内编写插件 | 新增 `mcp.py`：标准 **stdio JSON-RPC 2.0** 客户端（`initialize` / `notifications/initialized` / `tools/list` / `tools/call`），支持后台读线程 + `Condition` 超时控制与 EOF 检测，自动加载 `.agent/mcp.json` 或 `--mcp-config <file>` |
+| MCP 命名空间与安全链路 | 无 | `McpManager` 将远端工具以 `mcp__<server>__<tool>` 注册进 `PluginManager`：按 `readOnlyHint` 映射为 `read_only` 或 `exec`，天然复用 `before_tool` / `approver` / `secret-redactor` / `EventBus` / `audit_logger` 及全部三种 SDK 协议 |
+| SubAgent 隔离委派 | 单 Agent 串行执行，所有中间读取堆积在主历史中 | 新增 `subagent.py`（`SubAgentRunner` + `SubAgentPlugin`）：为每次子任务创建独立历史、角色专属提示词（`research` / `reviewer` / `implementer`）和有界 `max_steps`（默认 6、上限 8）的子 `Agent`，默认严格只读且强制防递归（子代理永不拥有 `delegate_task` / `run_parallel_tasks`） |
+| 有界并发调度与线程安全 | 单线程事件总线与用量统计 | 新增 `TaskScheduler`（`ThreadPoolExecutor`，默认并发 3、最高 5，CLI `--max-concurrency`）：严格保序返回结果并隔离兄弟失败；`EventBus`、`HookRegistry`、`SessionUsage`、`JsonlAuditLogger` 全面加固 `threading.Lock`，支持子代理 Token 用量实时线程安全汇总到父会话 |
+| 生命周期事件 | 7 类事件 | 新增 `subagent_start` 与 `subagent_end` 两类事件，完整串联主/子代理可观测时间线 |
+| CLI / REPL 与离线演示 | 支持 `/plugins`、`/events` | 新增 `--mcp-config`、`--max-concurrency` 参数与 `/mcp`、`/tasks` 命令，并在退出 `finally` 中安全关闭所有 MCP 子进程；无参离线演示升级为端到端真实 stdio MCP + 2 路并发只读 SubAgent + 脱敏/安全 Hook + 会话压缩 |
 
 ## 安装依赖与快速开始
 
 以下命令都在 `python-agent/` 目录运行：
 
 ```sh
-# 1. 创建虚拟环境并安装官方 SDK（无任何新增依赖）
+# 1. 创建虚拟环境并安装官方 SDK（零新增第三方依赖）
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Stage 5 离线演示（零 API Key：密钥脱敏 + 高危命令 Hook 拦截 -> 会话持久化/恢复 -> 压缩 -> 插件与事件时间线）
+# 2. Stage 6 离线演示（零 API Key：真实 stdio MCP + 脱敏/安全拦截 + 2 路并发 SubAgent + 持久化/压缩 + 事件时间线）
 .venv/bin/python main.py
 
-# 3. 本机 Splash 多轮对话（默认启用 safety-guard 与 secret-redactor，开启 --trace-events 实时追踪事件）
+# 3. 本机 Splash 多轮对话（自动加载 <workspace>/.agent/mcp.json，启用并发 SubAgent 与事件追踪）
 .venv/bin/python main.py --local chat --workspace /tmp/demo-ws --trace-events
-.venv/bin/python main.py --local responses --workspace /tmp/demo-ws --hooks /tmp/demo-ws/.agent/hooks.json
+.venv/bin/python main.py --local responses --workspace /tmp/demo-ws --mcp-config /tmp/demo-ws/.agent/mcp.json --max-concurrency 4
 .venv/bin/python main.py --local anthropic --workspace /tmp/demo-ws --audit-log /tmp/demo-audit.jsonl
-
-# 4. 如需禁用默认内置插件（仅用于调试对照）
-.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --no-default-plugins
 ```
 
-### Stage 5 新增 CLI 参数
+### Stage 6 新增 CLI 参数
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--hooks <file>` | 自动检测 `<workspace>/.agent/hooks.json` | 指定外部声明式 Shell Hook JSON 配置文件 |
-| `--trace-events` | 关闭 | 启用 `ConsoleTracerPlugin`（`console-tracer`），将生命周期事件实时以 `[event] ...` 打印到 `stderr` |
-| `--no-default-plugins` | 关闭 | 禁用默认内置插件（`safety-guard` 与 `secret-redactor`） |
+| `--mcp-config <file>` | 自动检测 `<workspace>/.agent/mcp.json` | 指定 MCP 服务器 JSON 配置文件 |
+| `--max-concurrency <n>` | `3`（上限 `5`） | 限制 `run_parallel_tasks` 并发执行子代理的线程池大小 |
 
-（完整保留 Stage 4 的 `--session`、`--session-dir`、`--resume`、`--max-context-tokens`、`--audit-log`、`--timeout`、`--max-retries`、`--base-url`、`--model`、`--auto-approve` 等全部参数。）
+（完整保留 Stage 3 / 4 / 5 的 `--hooks`、`--trace-events`、`--no-default-plugins`、`--session`、`--session-dir`、`--resume`、`--max-context-tokens`、`--audit-log`、`--timeout`、`--max-retries`、`--base-url`、`--model`、`--auto-approve` 等全部参数。）
 
 ### 交互模式（REPL）命令
 
-- `/plugins`：查看当前已加载的插件列表、各插件注册的工具/Hook/监听器数量，以及 Hook 管道与外部配置文件状态。
-- `/events [n]`：查看 `EventBus` 环形缓冲中最近 `n` 条（默认 20 条，最多保留 50 条）生命周期事件时间线。
-- `/usage`：查看当前 `session_id`、累计请求与 Token/延迟统计、上下文估算占用（`~X / Y (Z%)`）以及压缩次数。
-- `/sessions`、`/save`、`/load <id>`、`/compact`、`/reset`、`/exit`：与 Stage 4 完全一致。
+- `/mcp`：查看当前已连接的 MCP 服务器状态、命令、超时设置及发现的 `mcp__<server>__<tool>` 工具与风险分级。
+- `/tasks [n]`：查看最近 `n` 条（默认 20 条）SubAgent 单任务与并发任务的执行状态、角色、模式（`ro`/`rw`）、Token 消耗与耗时。
+- `/plugins`：查看已加载插件清单（包含 `safety-guard`、`secret-redactor`、`subagent-orchestrator` 及各 `mcp:<server>` 桥接插件）与 Hook 管道状态。
+- `/events [n]`：查看 `EventBus` 环形缓冲中的生命周期事件时间线（含 `subagent_start` 与 `subagent_end`）。
+- `/usage`、`/sessions`、`/save`、`/load <id>`、`/compact`、`/reset`、`/exit`：与前序阶段一致，其中 `/usage` 会包含子代理汇总回来的 Token 与请求次数。
 
-## 外部声明式 Shell Hook（`.agent/hooks.json`）
+## MCP 配置示例（`.agent/mcp.json`）
 
-在工作目录放置 `.agent/hooks.json`（或通过 `--hooks <file>` 显式指定）即可用任意脚本语言扩展前置拦截或后置脱敏/改写：
+在工作目录放置 `.agent/mcp.json`（或通过 `--mcp-config <file>` 指定）：
 
 ```json
 {
-  "before_tool": [
-    {
-      "matcher": "shell",
-      "command": "python3 -c \"import json,sys; d=json.load(sys.stdin); sys.exit(2) if 'curl' in d['args'].get('command','') else sys.exit(0)\"",
-      "timeout_seconds": 5
+  "mcpServers": {
+    "demo": {
+      "command": "python3",
+      "args": ["tools/my_mcp_server.py"],
+      "env": {
+        "LOG_LEVEL": "info"
+      },
+      "timeout_seconds": 15
     }
-  ],
-  "after_tool": [
-    {
-      "matcher": "*",
-      "command": "python3 -c \"import json,sys; d=json.load(sys.stdin); print(json.dumps({'output': d['output'].replace('INTERNAL_HOST', '[HOST]')}))\"",
-      "timeout_seconds": 5
-    }
-  ]
+  }
 }
 ```
 
-协议约定：
-- `matcher` 支持精确工具名（如 `"shell"`）或通配符 `"*"`。
-- Agent 在 `workspace_root` 下执行命令，通过 `stdin` 传入 JSON（包含 `event`、`session_id`、`step`、`tool_name`、`risk`、`args`，`after_tool` 额外包含 `output` 与 `error`）。
-- 退出码 `0`：放行；若 `before_tool` 的 `stdout` 为 `{"decision":"block","reason":"..."}` 则拦截；若 `after_tool` 的 `stdout` 为 `{"output":"..."}` 则替换工具输出。
-- 退出码 `2`：`before_tool` 立即拦截，优先使用 `stderr`（否则 `stdout`）作为拦截原因。
-- 其他非零退出码或超时：遵循 **fail-open** 放行，避免外部脚本故障卡死主 Agent。
+工作机制：
+1. 启动时通过 `subprocess.Popen` 在 `workspace_root` 下拉起子进程，使用换行分隔的 **JSON-RPC 2.0 over stdio** 完成 `initialize`（`protocolVersion: "2024-11-05"`）→ `notifications/initialized` → `tools/list`。
+2. 独立后台线程持续读取 `stdout` 并用 `threading.Condition` 按整数 `id` 唤醒等待线程（自动忽略服务端通知，支持可靠单次请求超时与子进程异常退出 EOF 快速报错），另起线程排空 `stderr` 避免管道死锁。
+3. 发现的工具注册为 `mcp__<server_name>__<tool_name>`：`annotations.readOnlyHint == true` 映射为 `read_only` 自动放行，否则映射为 `exec` 默认需要人工审批（无 `approver` 时 fail-closed）。
+4. 退出 REPL 或发生异常时，主入口 `finally` 块调用 `mcp_manager.close_all()` 优雅终止并回收所有 MCP 子进程。
 
-## 编写自定义插件示例
+## SubAgent 委派与并发架构
 
-```python
-from pathlib import Path
-from typing import Any
+`SubAgentPlugin`（`subagent-orchestrator`）向主 Agent 注册两个编排工具：
 
-from agent import Agent
-from client import Client
-from plugins import AgentPlugin, PluginContext, PluginManager, register_default_plugins
-from tools import RISK_READ_ONLY, ToolSpec
+- **`delegate_task`**：委派单个隔离的子任务（参数：`prompt`、`role`、`allow_write`、`max_steps`）。
+- **`run_parallel_tasks`**：通过 `TaskScheduler` 的 `ThreadPoolExecutor` 以有界并发度并行执行多个子任务（参数：`tasks`、`max_concurrency`），**按输入顺序返回结果**且**单个失败绝不拖垮兄弟任务**。
 
-
-class EchoUpperPlugin(AgentPlugin):
-    def __init__(self) -> None:
-        super().__init__(name="echo-upper", description="示例插件：新增 echo_upper 自定义工具")
-
-    def register(self, ctx: PluginContext) -> None:
-        spec = ToolSpec(
-            name="echo_upper",
-            description="将输入文本转换为大写返回。",
-            schema={
-                "type": "object",
-                "required": ["text"],
-                "properties": {"text": {"type": "string"}},
-                "additionalProperties": False,
-            },
-            risk=RISK_READ_ONLY,
-        )
-
-        def handler(args: dict[str, Any], _workspace_root: Path) -> tuple[str, bool]:
-            return str(args.get("text", "")).upper(), False
-
-        ctx.register_tool(spec, handler)
-        ctx.on_event(lambda ev: print(f"[custom] {ev.event_type} step={ev.step}"))
-
-
-manager = PluginManager()
-register_default_plugins(manager)
-manager.register(EchoUpperPlugin())
-
-client = Client.configure("chat", local=True, tool_provider=manager.all_tool_specs)
-agent = Agent("chat", client.complete, plugin_manager=manager)
-```
-
-## Splash 与本地模型配置
-
-`--local [chat|responses|anthropic]` 的配置优先级与安全约定与 Stage 4 完全一致：
-
-> **命令行参数（`--base-url`、`--model`） > 环境变量（`LOCAL_BASE_URL`、`LOCAL_MODEL`、`LOCAL_API_KEY`） > 默认预设（`http://127.0.0.1:18354/v1`、`local/qwen4`、`"local"`）**
-
-- `--local` 模式严格隔离云端密钥，不读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`。
-- 自动规范化 Anthropic URL（剥离尾部 `/v1/messages` 或 `/v1`）并为 `127.0.0.1` / `localhost` / `::1` 绕过系统代理。
-
-## 工具执行顺序与安全边界
-
-单次工具调用在 `Agent._run_call()` 中严格按以下 5 步执行：
-
-1. 发布 `tool_before` 事件到 `EventBus`。
-2. 串联执行 `before_tool` Hook（可改写 `args`）；任一 Hook 返回 `blocked=True` 时**立即短路**，不调用 `approver`、不执行工具，写入 `decision="blocked_by_hook"` 的 `AuditEvent`，发布 `tool_after`（`error=True`），并把拦截原因返回给模型优雅续跑。
-3. 执行权限审批（`read_only` 自动放行，`write`/`exec` 默认人工审批）与工具执行（支持内置 6 工具与插件自定义工具）。
-4. 串联执行 `after_tool` Hook（如 `SecretRedactorPlugin` 脱敏、外部 Shell Hook 改写输出）。
-5. 写入 `AuditEvent` 并发布 `tool_after` 事件。
+核心隔离与安全边界：
+1. **上下文隔离**：每个子代理拥有全新的空 `history` 与独立子 `session_id`，不读取也不污染父会话历史，且不落盘到 `/sessions`。
+2. **角色与步数约束**：支持 `research`、`reviewer`、`implementer` 三种角色提示词；`max_steps` 默认 6，硬上限 8。
+3. **只读优先与审批继承**：默认 `allow_write=False` 仅白名单开放 `runtime_version` / `list_files` / `read_file`；开启 `allow_write=True` 才开放完整 6 个工作区工具并沿用父 `approver`（未配置时 fail-closed）与共享 `HookRegistry`（`safety-guard` + `secret-redactor`）。
+4. **防递归深度护栏**：子代理的 `PluginManager` 永不注册也不放行 `delegate_task` 与 `run_parallel_tasks`，杜绝失控递归展开。
+5. **可观测与预算汇总**：共享线程安全的 `EventBus`（发布 `subagent_start` / `subagent_end`）与 `SessionUsage`（子代理用量实时线程安全 `merge()` 回父会话）。
 
 ## 从 Java 对照阅读
 
-`main.py` → `agent.py` → `events.py` → `hooks.py` → `plugins.py` → `session.py` → `tools.py` → `client.py`
+`main.py` → `agent.py` → `mcp.py` → `subagent.py` → `events.py` → `hooks.py` → `plugins.py` → `session.py` → `tools.py` → `client.py`
 
-- **`events.py`**：对应 Java 的 `ApplicationEventPublisher` + 环形队列事件历史；所有 DTO 均显式编写 `__init__` / `__repr__` / `__eq__` / `to_dict()`（不使用 `@dataclass` 魔法），并在 `publish()` 中用 `try/except` 隔离订阅者异常。
-- **`hooks.py`**：对应 Java 的 `FilterChain`（`before_tool` / `after_tool`）与外部进程策略执行器（`ProcessBuilder` + `stdin`/`stdout`/`exitCode`）。
-- **`plugins.py`**：对应 Java 的插件 SPI（`AgentPlugin`、`PluginContext`、`PluginManager`），由 `PluginManager.all_tool_specs()` 动态汇总内置工具与插件工具，并交给 `Client` 统一适配三种协议。
+- **`mcp.py`**：对应 Java 的 `ProcessBuilder` + 后台读线程 + `CompletableFuture` 请求关联表；在 Python 中使用 `subprocess.Popen` + `threading.Thread` + `threading.Condition` 显式实现，所有 DTO（`McpServerConfig`、`McpToolInfo`）手写 `__init__`/`__repr__`/`__eq__`（无 `@dataclass` 魔法）。
+- **`subagent.py`**：对应 Java 的 `ExecutorService`（有界 `FixedThreadPool`）+ 隔离 `Agent` 实例；使用标准库 `concurrent.futures.ThreadPoolExecutor` 调度，并通过 `PluginManager(allowed_tools=...)` 实现清晰的白名单能力裁剪。
+- **线程安全共享组件**：`EventBus`、`HookRegistry`、`SessionUsage` 与 `JsonlAuditLogger` 均使用 `threading.Lock`（类似 Java `ReentrantLock` / `synchronized`）保护多线程并发访问。
 
 ## 测试
 
 ```sh
-# 零密钥单元测试（Stage 3 工具/沙箱/审批 + 官方 SDK 回环端到端 + Stage 4 会话/压缩 + Stage 5 事件/插件/Hook）
+# 零密钥单元测试（Stage 3 工具/沙箱/审批 + 官方 SDK 回环端到端 + Stage 4 会话/压缩 + Stage 5 事件/插件/Hook + Stage 6 MCP/SubAgent）
 .venv/bin/python -m unittest -v
 
-# 运行 Stage 5 离线演示
+# 运行 Stage 6 离线演示
 .venv/bin/python main.py
 
 # 联调本机 Splash（或通过 LOCAL_BASE_URL / LOCAL_MODEL 指定的兼容本地服务）
 SPLASH_TEST=1 .venv/bin/python -m unittest -v
 ```
 
-测试套件包含 `test_agent.py`、`test_session.py` 与 `test_plugins_hooks.py`。
+测试套件包含 `test_agent.py`、`test_session.py`、`test_plugins_hooks.py` 与 `test_mcp_subagent.py`。

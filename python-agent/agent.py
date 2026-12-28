@@ -4,6 +4,7 @@ from collections.abc import Callable
 import copy
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -85,7 +86,7 @@ class Usage:
 
 
 class SessionUsage:
-    """整个会话累计的模型请求次数、Token 用量与总耗时（毫秒）。"""
+    """整个会话累计的模型请求次数、Token 用量与总耗时（毫秒），线程安全支持并发 SubAgent 汇总。"""
 
     def __init__(
         self,
@@ -95,6 +96,7 @@ class SessionUsage:
         total_tokens: int = 0,
         total_latency_ms: int = 0,
     ) -> None:
+        self._lock = threading.Lock()
         self.requests = requests
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
@@ -102,36 +104,50 @@ class SessionUsage:
         self.total_latency_ms = total_latency_ms
 
     def record(self, usage: Usage, duration_ms: int) -> None:
-        self.requests += 1
-        self.input_tokens += usage.input_tokens
-        self.output_tokens += usage.output_tokens
-        self.total_tokens += usage.total_tokens
-        self.total_latency_ms += duration_ms
+        with self._lock:
+            self.requests += 1
+            self.input_tokens += usage.input_tokens
+            self.output_tokens += usage.output_tokens
+            self.total_tokens += usage.total_tokens
+            self.total_latency_ms += duration_ms
+
+    def merge(self, other: "SessionUsage") -> None:
+        """线程安全地将子代理（SubAgent）的累计用量并入父会话。"""
+        snapshot = other.to_dict()
+        with self._lock:
+            self.requests += snapshot["requests"]
+            self.input_tokens += snapshot["input_tokens"]
+            self.output_tokens += snapshot["output_tokens"]
+            self.total_tokens += snapshot["total_tokens"]
+            self.total_latency_ms += snapshot["total_latency_ms"]
 
     def reset(self) -> None:
-        self.requests = 0
-        self.input_tokens = 0
-        self.output_tokens = 0
-        self.total_tokens = 0
-        self.total_latency_ms = 0
+        with self._lock:
+            self.requests = 0
+            self.input_tokens = 0
+            self.output_tokens = 0
+            self.total_tokens = 0
+            self.total_latency_ms = 0
 
     def format_summary(self) -> str:
+        snapshot = self.to_dict()
         return (
-            f"请求 {self.requests} 次 | "
-            f"输入 {self.input_tokens} tokens | "
-            f"输出 {self.output_tokens} tokens | "
-            f"合计 {self.total_tokens} tokens | "
-            f"总耗时 {self.total_latency_ms} ms"
+            f"请求 {snapshot['requests']} 次 | "
+            f"输入 {snapshot['input_tokens']} tokens | "
+            f"输出 {snapshot['output_tokens']} tokens | "
+            f"合计 {snapshot['total_tokens']} tokens | "
+            f"总耗时 {snapshot['total_latency_ms']} ms"
         )
 
     def to_dict(self) -> dict[str, int]:
-        return {
-            "requests": self.requests,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "total_tokens": self.total_tokens,
-            "total_latency_ms": self.total_latency_ms,
-        }
+        with self._lock:
+            return {
+                "requests": self.requests,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+                "total_latency_ms": self.total_latency_ms,
+            }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionUsage":
@@ -144,22 +160,17 @@ class SessionUsage:
         )
 
     def __repr__(self) -> str:
+        snapshot = self.to_dict()
         return (
-            f"SessionUsage(requests={self.requests}, input_tokens={self.input_tokens}, "
-            f"output_tokens={self.output_tokens}, total_tokens={self.total_tokens}, "
-            f"total_latency_ms={self.total_latency_ms})"
+            f"SessionUsage(requests={snapshot['requests']}, input_tokens={snapshot['input_tokens']}, "
+            f"output_tokens={snapshot['output_tokens']}, total_tokens={snapshot['total_tokens']}, "
+            f"total_latency_ms={snapshot['total_latency_ms']})"
         )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SessionUsage):
             return NotImplemented
-        return (
-            self.requests == other.requests
-            and self.input_tokens == other.input_tokens
-            and self.output_tokens == other.output_tokens
-            and self.total_tokens == other.total_tokens
-            and self.total_latency_ms == other.total_latency_ms
-        )
+        return self.to_dict() == other.to_dict()
 
 
 class AuditEvent:
@@ -208,16 +219,18 @@ class AuditEvent:
 
 
 class JsonlAuditLogger:
-    """将每条 AuditEvent 以 JSONL（每行一条 JSON）追加写入文件。"""
+    """将每条 AuditEvent 以 JSONL（每行一条 JSON）追加写入文件（线程安全）。"""
 
     def __init__(self, file_path: str | Path) -> None:
         self.path = Path(file_path)
+        self._lock = threading.Lock()
 
     def __call__(self, event: AuditEvent) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(event.to_dict(), ensure_ascii=False)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
 
 
 class Call:
@@ -301,6 +314,8 @@ class Agent:
         event_bus: EventBus | None = None,
         hook_registry: HookRegistry | None = None,
         plugin_manager: PluginManager | None = None,
+        max_steps: int = MAX_STEPS,
+        system_prompt: str = SYSTEM,
     ) -> None:
         if max_context_tokens <= 0:
             raise ValueError("max_context_tokens 必须大于 0")
@@ -308,6 +323,8 @@ class Agent:
             raise ValueError("compact_trigger_ratio 必须在 (0, 1] 范围内")
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns 必须大于等于 1")
+        if max_steps < 1:
+            raise ValueError("max_steps 必须大于等于 1")
         self.protocol = protocol
         self.complete = complete
         self.workspace_root = resolve_workspace_root(workspace_root)
@@ -322,6 +339,8 @@ class Agent:
         self.max_context_tokens = max_context_tokens
         self.compact_trigger_ratio = compact_trigger_ratio
         self.keep_recent_turns = keep_recent_turns
+        self.max_steps = max_steps
+        self.system_prompt = system_prompt
         self.compactions = 0
         self.history: list[dict[str, Any]] = []
         # 记录本会话用户选择“本会话自动允许”的工具名，reset() / load_session() 时清空。
@@ -486,7 +505,10 @@ class Agent:
         started_at = time.monotonic()
         spec = self.plugin_manager.get_tool_spec(call.name)
         if spec is None:
-            message = f"未知工具：{call.name}"
+            if not self.plugin_manager.is_tool_allowed(call.name):
+                message = f"当前环境禁止调用工具：{call.name}"
+            else:
+                message = f"未知工具：{call.name}"
             safe_args = call.args if isinstance(call.args, dict) else {}
             self.event_bus.emit(
                 EVENT_TOOL_BEFORE,
@@ -692,7 +714,7 @@ class Agent:
                     pending_usage.extend(comp_usage)
                     self._emit_compaction_event("auto", comp_result)
 
-            for step in range(MAX_STEPS):
+            for step in range(self.max_steps):
                 step_no = step + 1
                 steps_executed = step_no
                 self.event_bus.emit(
@@ -742,11 +764,11 @@ class Agent:
                         data={"success": True, "reply_length": len(reply.text)},
                     )
                     return reply.text
-                if step == MAX_STEPS - 1:
+                if step == self.max_steps - 1:
                     break
                 # extend 相当于 Java 的 addAll，下一次推理会看到这些工具结果。
                 pending.extend(self._tool_results(reply.calls, step=step_no))
-            raise RuntimeError(f"已达到 {MAX_STEPS} 次模型调用上限")
+            raise RuntimeError(f"已达到 {self.max_steps} 次模型调用上限")
         except Exception as exc:
             self.event_bus.emit(
                 EVENT_TURN_END,
