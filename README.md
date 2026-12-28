@@ -2,7 +2,7 @@
 
 从零手写到生产级 Coding Agent 的**四语言渐进式学习仓库**（**Java、Go、TypeScript、Python**）：从第一阶段的极简 Mini Agent 起步，按 Git 分支一步步演进至生产级 Coding Agent。
 
-**当前分支：`stage-5-events-hooks` / `main`（第五阶段：事件总线、插件机制与 Hook 拦截管线）**
+**当前分支：`stage-6-mcp-subagent` / `main`（第六阶段：MCP 客户端、SubAgent 委派与有界并发任务调度）**
 
 ## 分支学习路径（由浅入深）
 
@@ -12,26 +12,25 @@
 2. **`stage-2-multi-protocol`**：零 AI 框架、零厂商 SDK，纯手写 HTTP + JSON + SSE，掌握三种主流协议适配、多轮对话回滚与流式工具调用。
 3. **`stage-3-tools-approval`**：仍保持零 SDK，新增真实编码工具（`read_file` / `write_file` / `edit_file` / `shell` / `list_files` / `runtime_version`）、工作目录沙箱边界与交互式权限审批机制。
 4. **`stage-4-session-context`**：改用各语言官方 OpenAI / Anthropic SDK（补齐重试、超时、本地模型配置化、`/usage` 用量统计与 JSONL 工具审计日志），并新增 Session 磁盘持久化（保存/恢复/列举）、按轮次边界安全的上下文压缩（自动 + 手动 `/compact`）与上下文 Token 预算监控。
-5. **`stage-5-events-hooks` / `main`**（当前分支）：新增类型化生命周期**事件总线（`EventBus`）**、**前置/后置 Hook 拦截管线（代码级 + 声明式 `.agent/hooks.json` 外部脚本 Hook）** 与 **插件机制（`PluginManager` + 内置安全防护与密钥脱敏插件）**，让 Agent 具备接近真实 Coding Agent 的可扩展架构。
+5. **`stage-5-events-hooks`**：新增类型化生命周期事件总线（`EventBus`）、前置/后置 Hook 拦截管线（代码级 + `.agent/hooks.json` 外部脚本 Hook）与插件机制（`PluginManager` + `safety-guard` / `secret-redactor` / `console-tracer`）。
+6. **`stage-6-mcp-subagent` / `main`**（当前分支）：新增标准 **MCP（Model Context Protocol）`stdio` JSON-RPC 2.0 客户端**（动态发现外部 MCP 工具并统一纳入 Hook/审批/审计管线）、**上下文隔离的 SubAgent 委派（`delegate_task`）** 与 **有界并发任务调度器（`run_parallel_tasks`）**。
 
-## 与上一阶段（`stage-4-session-context`）的区别与强化点
+## 与上一阶段（`stage-5-events-hooks`）的区别与强化点
 
-在第四阶段解决长会话持久化与上下文压缩之后，本分支重点解决生产级 Agent 的**可观测解耦、安全护栏拦截与无侵入扩展**问题：
+在第五阶段建立事件总线、插件与 Hook 扩展点之后，本分支进一步补齐现代 Coding Agent 的**外部工具生态接入**与**多 Agent 并发编排**能力：
 
-- **生命周期事件总线（`EventBus`）**：
-  - 统一发布 7 类标准事件：`turn_start`、`llm_request`、`llm_response`、`tool_before`、`tool_after`、`compaction`、`turn_end`。
-  - 支持多订阅者顺序触发、取消订阅、最近 50 条环形缓冲（供 `/events` 查看）以及**监听器异常隔离**（单个订阅者报错绝不中断主循环）。
-- **前置 / 后置 Hook 拦截管线（`HookRegistry` + 外部 Shell Hook）**：
-  - `before_tool`：在审批与执行之前介入，可改写参数或直接拦截（`BLOCK`）；被拦截工具不会触发审批与副作用，审计记录为 `blocked_by_hook`，并将拦截原因作为错误结果回填给模型优雅续跑。
-  - `after_tool`：在工具结果返回给模型前进行检查、脱敏或改写。
-  - **声明式外部脚本 Hook（`.agent/hooks.json` / `--hooks <file>`）**：按 `matcher`（精确工具名或 `*`）匹配，通过 `stdin` 传入 JSON 载荷，约定退出码 `0` 放行（支持 stdout JSON 改写/拦截）、退出码 `2` 显式拦截、其他错误或超时安全降级（fail-open）。
-- **插件机制（`PluginManager`）与内置默认插件**：
-  - 一个插件可通过 `PluginContext` 一次性注册**自定义工具**（自动下发给三种模型协议）、**事件监听器**和 **Hook**。
-  - 默认内置两个实用安全插件（可用 `--no-default-plugins` 关闭）：
-    - `safety-guard`：在审批之前直接拦截危险 Shell 命令（如 `rm -rf /`、`mkfs`、`dd if=`、fork 炸弹）及敏感凭证文件写入（`.env`、`id_rsa`、`*.pem`、`*.key`，允许 `.env.example`），即便开启 `--auto-approve` 依然生效。
-    - `secret-redactor`：在工具输出进入上下文前自动将 `sk-...`、`sk-ant-...`、`ghp_...`、`gho_...`、`AKIA...` 等密钥脱敏为 `[REDACTED]`。
-  - 可选内置 `console-tracer`（通过 `--trace-events` 开启），实时向 `stderr` 打印结构化事件流。
-- **新增 CLI 参数与 REPL 命令**：新增 `--hooks <file>`、`--trace-events`、`--no-default-plugins` 以及 `/plugins`、`/events` 交互命令；无参离线演示新增密钥脱敏与危险命令拦截演示。
+- **MCP `stdio` JSON-RPC 2.0 客户端（`.agent/mcp.json` / `--mcp-config`）**：
+  - 零新增重型框架依赖，直接实现标准 MCP `stdio` 握手与调用（`initialize` → `notifications/initialized` → `tools/list` → `tools/call`），支持超时控制与退出时优雅关闭子进程。
+  - 自动发现并按 **`mcp__<server>__<tool>`** 命名空间动态注册到 `PluginManager`，无缝下发给 OpenAI Chat / Responses / Anthropic 三种协议。
+  - 默认按 `exec` 高风险要求审批（若 MCP 工具声明 `annotations.readOnlyHint = true` 则按 `read_only` 自动放行），并完整经过 `before_tool` / `after_tool`（含密钥脱敏）、`EventBus` 与 JSONL 审计日志。
+- **上下文隔离的 SubAgent 委派（`delegate_task`）**：
+  - 每个子 Agent 拥有独立干净的会话上下文、角色化系统提示（`research` / `reviewer` / `implementer`）与有界步数上限（默认 6 步、上限 8 步），避免中间过程污染主 Agent 上下文窗口。
+  - **默认只读 + 递归深度保护**：`allow_write=false` 时仅开放只读工具（`runtime_version` / `list_files` / `read_file`）；`allow_write=true` 时继承主会话审批器；子 Agent 绝不注入 `delegate_task` / `run_parallel_tasks`，防止无限递归派生。
+  - 子 Agent 消耗的 Token 自动汇总至主会话 `/usage`，并在共享 `EventBus` 上发布 `subagent_start` / `subagent_end` 事件。
+- **有界并发任务调度器（`TaskScheduler` + `run_parallel_tasks`）**：
+  - Java 25 虚拟线程 + `Semaphore`、Go `WaitGroup` + 信号量通道、TypeScript 有界异步工作池、Python `ThreadPoolExecutor`，统一通过 `--max-concurrency <n>`（默认 3，上限 5）控制并发度。
+  - 严格保持结果顺序与输入一致、单任务失败隔离（不中断兄弟任务），并记录任务历史供 `/tasks` 查看。
+- **新增 CLI 参数与 REPL 命令**：新增 `--mcp-config <file>`、`--max-concurrency <n>` 以及 `/mcp`、`/tasks` 命令；离线演示自动拉起本地 Mock MCP 服务并并发调度 2 个只读 SubAgent。
 
 ## 核心能力
 
@@ -167,6 +166,8 @@ cd ts-agent && node main.ts --local chat
 
 常用参数与交互命令：
 
+- `--mcp-config <文件>`：加载 MCP `stdio` 服务配置 JSON（未指定时若 `<workspace>/.agent/mcp.json` 存在则自动加载）
+- `--max-concurrency <n>`：并发 SubAgent 最大并行数（默认 `3`，上限 `5`）
 - `--hooks <文件>`：加载外部声明式 Shell Hook 配置 JSON（未指定时若 `<workspace>/.agent/hooks.json` 存在则自动加载）
 - `--trace-events`：启用内置 `console-tracer` 插件，实时向 `stderr` 输出生命周期事件
 - `--no-default-plugins`：禁用内置默认插件（`safety-guard` 与 `secret-redactor`）
@@ -183,6 +184,8 @@ cd ts-agent && node main.ts --local chat
 - `--audit-log <文件路径>`：将每次工具调用与审批决策以 JSONL 格式追加写入审计日志
 - `--no-stream`：关闭 SSE 流式输出，改用普通 JSON 响应
 - `--interactive`：带初始问题启动并在回答后继续多轮交互
+- `/mcp`：查看已连接的 MCP 服务状态及动态发现的 `mcp__<server>__<tool>` 工具列表
+- `/tasks`：查看近期 SubAgent 与并发任务调度执行记录（角色、状态、耗时、Token）
 - `/plugins`：查看已加载插件、已注册工具（内置 + 插件扩展）、Hook 与事件监听器数量
 - `/events`：查看当前会话最近记录的生命周期事件（最多 20 条）
 - `/sessions`：列出已保存的本地会话
@@ -244,8 +247,8 @@ coding-agent-from-scratch/
 - [x] **第二阶段**：OpenAI Chat / OpenAI Responses / Anthropic 三种协议、多轮对话、SSE 流式输出与多语言对照实现
 - [x] **第三阶段**：`ReadFile` / `WriteFile` / `EditFile` / `Shell` 等工具与权限审批机制
 - [x] **第四阶段**：Session 持久化、上下文压缩与 Token 预算监控（`stage-4-session-context`）
-- [x] **第五阶段**：事件总线、插件机制与 Hook（当前分支 `stage-5-events-hooks` / `main`）
-- [ ] **第六阶段**：MCP、SubAgent 与任务调度
+- [x] **第五阶段**：事件总线、插件机制与 Hook（`stage-5-events-hooks`）
+- [x] **第六阶段**：MCP、SubAgent 与任务调度（当前分支 `stage-6-mcp-subagent` / `main`）
 - [ ] **第七阶段**：实现 ACP Server，接入外部 Coding Agent 客户端
 
 ## 安全说明
