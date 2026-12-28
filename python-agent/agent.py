@@ -47,6 +47,7 @@ from tools import (
 )
 
 MAX_STEPS = 12
+MAX_TOOL_PREVIEW_CHARS = 2000
 SYSTEM = (
     "你是运行在受控工作目录内的编程助手。"
     "可用工具包括：runtime_version、list_files、read_file、write_file、edit_file、shell。"
@@ -54,6 +55,25 @@ SYSTEM = (
     "查询运行时版本请调用 runtime_version，按工具返回的完整版本回答。"
     "如果用户拒绝了某次工具调用，请尊重用户决定，说明情况或给出替代方案，不要反复强行重试。"
 )
+
+
+class TurnCancelledError(Exception):
+    """当前对话轮次被外部取消（例如 ACP session/cancel），类似 Java 的 CancellationException。"""
+
+
+class MaxStepsError(RuntimeError):
+    """单轮对话达到最大模型推理步数上限（RuntimeError 子类，保持与旧版测试完全兼容）。"""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TurnCancelledError("当前轮次已被取消")
+
+
+def _preview_tool_output(text: str, limit: int = MAX_TOOL_PREVIEW_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)] + "..."
 
 
 class Usage:
@@ -501,7 +521,13 @@ class Agent:
         )
         self.audit_logger(event)
 
-    def _run_call(self, call: Call, step: int = 0) -> tuple[str, bool]:
+    def _run_call(
+        self,
+        call: Call,
+        step: int = 0,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, bool]:
+        _check_cancelled(cancel_event)
         started_at = time.monotonic()
         spec = self.plugin_manager.get_tool_spec(call.name)
         if spec is None:
@@ -514,7 +540,13 @@ class Agent:
                 EVENT_TOOL_BEFORE,
                 session_id=self.session_id,
                 step=step,
-                data={"tool_name": call.name, "risk": "unknown", "args": safe_args},
+                data={
+                    "call_id": call.id,
+                    "tool_name": call.name,
+                    "risk": "unknown",
+                    "args": safe_args,
+                    "title": f"调用工具 {call.name}",
+                },
             )
             self._emit_audit(call.name, "unknown", "rejected", started_at, True, message)
             duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -523,11 +555,14 @@ class Agent:
                 session_id=self.session_id,
                 step=step,
                 data={
+                    "call_id": call.id,
                     "tool_name": call.name,
                     "risk": "unknown",
                     "decision": "rejected",
                     "error": True,
                     "duration_ms": duration_ms,
+                    "output_length": len(message),
+                    "output_preview": _preview_tool_output(message),
                 },
             )
             return message, True
@@ -537,7 +572,13 @@ class Agent:
                 EVENT_TOOL_BEFORE,
                 session_id=self.session_id,
                 step=step,
-                data={"tool_name": call.name, "risk": spec.risk, "args": {}},
+                data={
+                    "call_id": call.id,
+                    "tool_name": call.name,
+                    "risk": spec.risk,
+                    "args": {},
+                    "title": f"调用工具 {call.name}",
+                },
             )
             self._emit_audit(call.name, spec.risk, "rejected", started_at, True, message)
             duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -546,21 +587,32 @@ class Agent:
                 session_id=self.session_id,
                 step=step,
                 data={
+                    "call_id": call.id,
                     "tool_name": call.name,
                     "risk": spec.risk,
                     "decision": "rejected",
                     "error": True,
                     "duration_ms": duration_ms,
+                    "output_length": len(message),
+                    "output_preview": _preview_tool_output(message),
                 },
             )
             return message, True
+
+        initial_request = build_approval_request(spec, call.args, call_id=call.id)
 
         # 1. 发布 tool_before 事件
         self.event_bus.emit(
             EVENT_TOOL_BEFORE,
             session_id=self.session_id,
             step=step,
-            data={"tool_name": call.name, "risk": spec.risk, "args": dict(call.args)},
+            data={
+                "call_id": call.id,
+                "tool_name": call.name,
+                "risk": spec.risk,
+                "args": dict(call.args),
+                "title": initial_request.summary,
+            },
         )
 
         # 2. 依次运行 before_tool Hook（若任一拦截，直接短路，绝不触发审批与执行）
@@ -582,6 +634,7 @@ class Agent:
                 session_id=self.session_id,
                 step=step,
                 data={
+                    "call_id": call.id,
                     "tool_name": call.name,
                     "risk": spec.risk,
                     "decision": "blocked_by_hook",
@@ -589,6 +642,8 @@ class Agent:
                     "duration_ms": duration_ms,
                     "blocked_by_hook": True,
                     "reason": reason,
+                    "output_length": len(message),
+                    "output_preview": _preview_tool_output(message),
                 },
             )
             return message, True
@@ -596,7 +651,7 @@ class Agent:
         effective_args = dict(hook_decision.args) if hook_decision.args is not None else dict(call.args)
 
         # 3. 权限审批与工具执行（同时支持内置工具和插件注册的自定义工具）
-        request = build_approval_request(spec, effective_args)
+        request = build_approval_request(spec, effective_args, call_id=call.id)
         if spec.risk == RISK_READ_ONLY:
             decision = "auto_read_only"
         elif call.name in self.session_approved_tools:
@@ -610,16 +665,39 @@ class Agent:
                 session_id=self.session_id,
                 step=step,
                 data={
+                    "call_id": call.id,
                     "tool_name": call.name,
                     "risk": spec.risk,
                     "decision": DECISION_DENY,
                     "error": True,
                     "duration_ms": duration_ms,
+                    "output_length": len(message),
+                    "output_preview": _preview_tool_output(message),
                 },
             )
             return message, True
         else:
             decision = self.approver(request)
+            if cancel_event is not None and cancel_event.is_set():
+                cancel_msg = f"工具调用已取消（{call.name}）"
+                self._emit_audit(call.name, spec.risk, "cancelled", started_at, True, request.summary)
+                duration_ms = int((time.monotonic() - started_at) * 1000)
+                self.event_bus.emit(
+                    EVENT_TOOL_AFTER,
+                    session_id=self.session_id,
+                    step=step,
+                    data={
+                        "call_id": call.id,
+                        "tool_name": call.name,
+                        "risk": spec.risk,
+                        "decision": "cancelled",
+                        "error": True,
+                        "duration_ms": duration_ms,
+                        "output_length": len(cancel_msg),
+                        "output_preview": _preview_tool_output(cancel_msg),
+                    },
+                )
+                raise TurnCancelledError("当前轮次已被取消")
             if decision == DECISION_ALLOW_SESSION:
                 self.session_approved_tools.add(call.name)
             elif decision != DECISION_ALLOW_ONCE:
@@ -631,15 +709,19 @@ class Agent:
                     session_id=self.session_id,
                     step=step,
                     data={
+                        "call_id": call.id,
                         "tool_name": call.name,
                         "risk": spec.risk,
                         "decision": DECISION_DENY,
                         "error": True,
                         "duration_ms": duration_ms,
+                        "output_length": len(message),
+                        "output_preview": _preview_tool_output(message),
                     },
                 )
                 return message, True
 
+        _check_cancelled(cancel_event)
         text, error = self.plugin_manager.execute_tool(call.name, effective_args, self.workspace_root)
 
         # 4. 依次运行 after_tool Hook，在返回模型前完成脱敏、改写或后置检查
@@ -664,31 +746,46 @@ class Agent:
             session_id=self.session_id,
             step=step,
             data={
+                "call_id": call.id,
                 "tool_name": call.name,
                 "risk": spec.risk,
                 "decision": decision,
                 "error": error,
                 "duration_ms": final_duration_ms,
                 "output_length": len(text),
+                "output_preview": _preview_tool_output(text),
             },
         )
+        _check_cancelled(cancel_event)
         return text, error
 
-    def _tool_results(self, calls: list[Call], step: int = 0) -> list[dict[str, Any]]:
+    def _tool_results(
+        self,
+        calls: list[Call],
+        step: int = 0,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for call in calls:
-            text, error = self._run_call(call, step=step)
+            _check_cancelled(cancel_event)
+            text, error = self._run_call(call, step=step, cancel_event=cancel_event)
             if self.protocol == "chat":
                 items.append({"role": "tool", "tool_call_id": call.id, "content": text})
             elif self.protocol == "responses":
                 items.append({"type": "function_call_output", "call_id": call.id, "output": text})
             else:
                 items.append({"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": error})
+            _check_cancelled(cancel_event)
         if self.protocol == "anthropic":
             return [{"role": "user", "content": items}]
         return items
 
-    def send(self, question: str, on_text: TextCallback | None = None) -> str:
+    def send(
+        self,
+        question: str,
+        on_text: TextCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
         if not question.strip():
             raise ValueError("问题不能为空")
         pending = copy.deepcopy(self.history)
@@ -705,6 +802,7 @@ class Agent:
         pending_usage: list[tuple[Usage, int]] = []
         steps_executed = 0
         try:
+            _check_cancelled(cancel_event)
             threshold = int(self.max_context_tokens * self.compact_trigger_ratio)
             if estimate_tokens(pending) >= threshold and len(group_history_turns(pending)) > self.keep_recent_turns:
                 compacted_history, comp_result, comp_usage = self._run_compaction(pending, self.keep_recent_turns)
@@ -715,6 +813,7 @@ class Agent:
                     self._emit_compaction_event("auto", comp_result)
 
             for step in range(self.max_steps):
+                _check_cancelled(cancel_event)
                 step_no = step + 1
                 steps_executed = step_no
                 self.event_bus.emit(
@@ -743,12 +842,13 @@ class Agent:
                         "duration_ms": reply.duration_ms,
                     },
                 )
+                _check_cancelled(cancel_event)
                 pending_usage.append((reply.usage, reply.duration_ms))
                 pending.extend(reply.items)
                 if not reply.calls:
                     if not reply.text.strip():
                         raise ValueError("模型回复为空")
-                    # 事务式提交：只有整轮成功后才提交历史、用量、压缩计数并落盘，失败时全部回滚。
+                    # 事务式提交：只有整轮成功后才提交历史、用量、压缩计数并落盘，失败或取消时全部回滚。
                     self.history = pending
                     for usage_item, duration_ms in pending_usage:
                         self.usage.record(usage_item, duration_ms)
@@ -767,13 +867,17 @@ class Agent:
                 if step == self.max_steps - 1:
                     break
                 # extend 相当于 Java 的 addAll，下一次推理会看到这些工具结果。
-                pending.extend(self._tool_results(reply.calls, step=step_no))
-            raise RuntimeError(f"已达到 {self.max_steps} 次模型调用上限")
+                pending.extend(self._tool_results(reply.calls, step=step_no, cancel_event=cancel_event))
+            raise MaxStepsError(f"已达到 {self.max_steps} 次模型调用上限")
         except Exception as exc:
             self.event_bus.emit(
                 EVENT_TURN_END,
                 session_id=self.session_id,
                 step=steps_executed,
-                data={"success": False, "error": str(exc)},
+                data={
+                    "success": False,
+                    "cancelled": isinstance(exc, TurnCancelledError),
+                    "error": str(exc),
+                },
             )
             raise

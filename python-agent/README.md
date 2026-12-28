@@ -1,8 +1,8 @@
 # Python 3.10+ Coding Agent
 
-> **当前分支：`stage-6-mcp-subagent`（第六阶段：MCP stdio 客户端、SubAgent 委派与有界并发任务调度）**
+> **当前分支：`stage-7-acp-server`（第七阶段：标准 ACP v1 服务器与外部客户端双向接入）**
 >
-> 在 Stage 5（事件总线、插件机制、前置/后置 Hook 与内置安全/脱敏插件）的基础上，继续保持零新增第三方依赖（仅使用 `openai` / `anthropic` 官方 SDK 与 Python 标准库），新增标准 `stdio` JSON-RPC 2.0 MCP 客户端与工具桥接（`mcp.py`），以及隔离上下文的 SubAgent 委派器与有界并发任务调度器（`subagent.py`）。
+> 在 Stage 6（MCP stdio 客户端、SubAgent 委派与有界并发任务调度）的基础上，继续保持零新增第三方依赖（仅使用 `openai` / `anthropic` 官方 SDK 与 Python 标准库），新增标准 **ACP（Agent Client Protocol）v1** 双向 `stdio` JSON-RPC 2.0 服务器（`acp.py`），新增可取消的 `Agent.send(..., cancel_event=...)` 事务回滚能力，并通过 `--acp` 参数让 T3 Code、Zed 等任意支持 ACP 的外部 Coding Agent 客户端直接接入本 Agent（完整保留全部工具、沙箱、审批、Hook、插件、会话持久化、MCP 与 SubAgent 能力）。
 
 ## 分支渐进学习路线
 
@@ -11,18 +11,19 @@
 3. **`stage-3-tools-approval`**：在零依赖基础上引入 6 个文件/Shell 工具、工作目录沙箱与人工权限审批。
 4. **`stage-4-session-context`**：切换官方 `openai` / `anthropic` SDK，补齐超时重试、用量与 JSONL 审计、本地会话持久化、跨实例恢复与按轮次边界的上下文压缩。
 5. **`stage-5-events-hooks`**：新增 `EventBus`、`HookRegistry` + 外部 `.agent/hooks.json` Shell Hook、`PluginManager` 与内置默认插件（`safety-guard`、`secret-redactor`）及可选事件追踪插件（`console-tracer`）。
-6. **`stage-6-mcp-subagent`（当前分支）**：新增 `mcp.py`（`stdio` JSON-RPC 2.0 `McpStdioClient` + `McpManager` + `.agent/mcp.json`）与 `subagent.py`（`SubAgentRunner` + `TaskScheduler` + `SubAgentPlugin`），支持远端 MCP 工具无缝接入安全/脱敏/审批/三协议链路，以及隔离只读优先、防递归、可并发的 SubAgent 编排。
+6. **`stage-6-mcp-subagent`**：新增 `mcp.py`（`stdio` JSON-RPC 2.0 `McpStdioClient` + `McpManager` + `.agent/mcp.json`）与 `subagent.py`（`SubAgentRunner` + `TaskScheduler` + `SubAgentPlugin`）。
+7. **`stage-7-acp-server`（当前分支）**：新增 `acp.py`（`AcpSession` + `AcpServer`）与 `--acp` CLI 模式，支持标准 ACP v1 双向 `stdio` JSON-RPC 2.0 协议、实时流式 `session/update`、双向 `session/request_permission` 权限弹窗、跨进程 `session/list` + `session/load` 历史回放以及即时 `session/cancel` 中断回滚。
 
-## 与上一阶段（`stage-5-events-hooks`）的区别与强化点
+## 与上一阶段（`stage-6-mcp-subagent`）的区别与强化点
 
-| 维度 | 上一阶段（`stage-5-events-hooks`） | `stage-6-mcp-subagent`（当前分支） |
+| 维度 | 上一阶段（`stage-6-mcp-subagent`） | `stage-7-acp-server`（当前分支） |
 | --- | --- | --- |
-| 外部工具生态（MCP） | 自定义工具需在 Python 代码内编写插件 | 新增 `mcp.py`：标准 **stdio JSON-RPC 2.0** 客户端（`initialize` / `notifications/initialized` / `tools/list` / `tools/call`），支持后台读线程 + `Condition` 超时控制与 EOF 检测，自动加载 `.agent/mcp.json` 或 `--mcp-config <file>` |
-| MCP 命名空间与安全链路 | 无 | `McpManager` 将远端工具以 `mcp__<server>__<tool>` 注册进 `PluginManager`：按 `readOnlyHint` 映射为 `read_only` 或 `exec`，天然复用 `before_tool` / `approver` / `secret-redactor` / `EventBus` / `audit_logger` 及全部三种 SDK 协议 |
-| SubAgent 隔离委派 | 单 Agent 串行执行，所有中间读取堆积在主历史中 | 新增 `subagent.py`（`SubAgentRunner` + `SubAgentPlugin`）：为每次子任务创建独立历史、角色专属提示词（`research` / `reviewer` / `implementer`）和有界 `max_steps`（默认 6、上限 8）的子 `Agent`，默认严格只读且强制防递归（子代理永不拥有 `delegate_task` / `run_parallel_tasks`） |
-| 有界并发调度与线程安全 | 单线程事件总线与用量统计 | 新增 `TaskScheduler`（`ThreadPoolExecutor`，默认并发 3、最高 5，CLI `--max-concurrency`）：严格保序返回结果并隔离兄弟失败；`EventBus`、`HookRegistry`、`SessionUsage`、`JsonlAuditLogger` 全面加固 `threading.Lock`，支持子代理 Token 用量实时线程安全汇总到父会话 |
-| 生命周期事件 | 7 类事件 | 新增 `subagent_start` 与 `subagent_end` 两类事件，完整串联主/子代理可观测时间线 |
-| CLI / REPL 与离线演示 | 支持 `/plugins`、`/events` | 新增 `--mcp-config`、`--max-concurrency` 参数与 `/mcp`、`/tasks` 命令，并在退出 `finally` 中安全关闭所有 MCP 子进程；无参离线演示升级为端到端真实 stdio MCP + 2 路并发只读 SubAgent + 脱敏/安全 Hook + 会话压缩 |
+| 外部协议接入（ACP v1） | 仅支持本机终端单次提问与 REPL 交互 | 新增 `acp.py`（`AcpServer` + `AcpSession`）与 `--acp` 启动参数：完整实现标准 **ACP v1 over stdio JSON-RPC 2.0** 服务器，可被 T3 Code、Zed、ACP CLI 等外部客户端直接作为子进程拉起 |
+| 双向并发通信与流式推送 | 单向终端 `print` 流式输出 | `session/prompt` 在独立工作线程执行，主读线程永不阻塞；通过写锁串行向 `stdout` 推送单行 JSON 帧（所有诊断日志严格写往 `stderr`），实时流式输出 `agent_message_chunk`、`tool_call`、`tool_call_update` |
+| 远程交互式权限审批 | 依赖终端 `input()` 阻塞审批 | 将 `Approver` 桥接为 **Agent → Client 双向 `session/request_permission`** 请求：支持 `allow_once`、`allow_always`（会话内免重复弹窗）、`reject_once`；对拒绝、取消、未知 `optionId` 与超时严格执行 **fail-closed** 拒绝 |
+| 轮次取消与事务安全 | 无显式运行中取消信号 | `Agent.send(question, on_text=None, cancel_event=None)` 新增 `TurnCancelledError` 与多检查点取消机制：收到 `session/cancel` 立即唤醒权限等待并返回 `stopReason: "cancelled"`，回滚未提交内存且不破坏 `SessionStore` 落盘快照 |
+| 会话发现、加载与历史回放 | 仅通过 REPL `/sessions`、`/load` 访问 | 新增 `session/new`、`session/list`、`session/load`（跨进程恢复并自动以 `user_message_chunk` / `agent_message_chunk` 回放历史）与 `session/close`（清理会话级 `McpManager` 子进程） |
+| 离线演示与测试覆盖 | Stage 6 MCP + SubAgent 离线演示 | 无参 `main.py` 保留完整 Stage 6 演示并追加 Stage 7 **真实 `os.pipe()` ACP 回环演示**；新增 `test_acp.py` 全覆盖握手、流式、双向审批、取消、跨实例恢复与 JSON-RPC 2.0 错误码 |
 
 ## 安装依赖与快速开始
 
@@ -34,90 +35,131 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Stage 6 离线演示（零 API Key：真实 stdio MCP + 脱敏/安全拦截 + 2 路并发 SubAgent + 持久化/压缩 + 事件时间线）
+# 2. Stage 7 离线演示（零 API Key：Stage 6 全链路 + Stage 7 真实 os.pipe() ACP v1 双向回环演示）
 .venv/bin/python main.py
 
-# 3. 本机 Splash 多轮对话（自动加载 <workspace>/.agent/mcp.json，启用并发 SubAgent 与事件追踪）
-.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --trace-events
-.venv/bin/python main.py --local responses --workspace /tmp/demo-ws --mcp-config /tmp/demo-ws/.agent/mcp.json --max-concurrency 4
-.venv/bin/python main.py --local anthropic --workspace /tmp/demo-ws --audit-log /tmp/demo-audit.jsonl
+# 3. 启动 ACP v1 stdio 服务器（对接本机 Splash / Ollama / 云端模型）
+.venv/bin/python main.py --acp --local chat --workspace /tmp/demo-ws
+.venv/bin/python main.py --acp --local responses --workspace /tmp/demo-ws --trace-events
+.venv/bin/python main.py --acp --local anthropic --workspace /tmp/demo-ws --audit-log /tmp/acp-audit.jsonl
+
+# 4. 传统交互式 REPL 与单次提问仍 100% 保留
+.venv/bin/python main.py --local chat --workspace /tmp/demo-ws --interactive
 ```
 
-### Stage 6 新增 CLI 参数
+### Stage 7 新增 CLI 参数
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--mcp-config <file>` | 自动检测 `<workspace>/.agent/mcp.json` | 指定 MCP 服务器 JSON 配置文件 |
-| `--max-concurrency <n>` | `3`（上限 `5`） | 限制 `run_parallel_tasks` 并发执行子代理的线程池大小 |
+| `--acp` | `False` | 启动标准 ACP v1 (`stdio` JSON-RPC 2.0) 服务器；`stdout` 仅输出合法 JSON-RPC 帧，所有状态与 `--trace-events` 日志严格输出至 `stderr` |
 
-（完整保留 Stage 3 / 4 / 5 的 `--hooks`、`--trace-events`、`--no-default-plugins`、`--session`、`--session-dir`、`--resume`、`--max-context-tokens`、`--audit-log`、`--timeout`、`--max-retries`、`--base-url`、`--model`、`--auto-approve` 等全部参数。）
+（完整保留 Stage 3 / 4 / 5 / 6 的 `--local`、`--base-url`、`--model`、`--workspace`、`--auto-approve`、`--timeout`、`--max-retries`、`--audit-log`、`--session-dir`、`--max-context-tokens`、`--hooks`、`--trace-events`、`--no-default-plugins`、`--mcp-config`、`--max-concurrency` 等全部参数。）
 
-### 交互模式（REPL）命令
+## ACP v1 协议方法与双向交互流程
 
-- `/mcp`：查看当前已连接的 MCP 服务器状态、命令、超时设置及发现的 `mcp__<server>__<tool>` 工具与风险分级。
-- `/tasks [n]`：查看最近 `n` 条（默认 20 条）SubAgent 单任务与并发任务的执行状态、角色、模式（`ro`/`rw`）、Token 消耗与耗时。
-- `/plugins`：查看已加载插件清单（包含 `safety-guard`、`secret-redactor`、`subagent-orchestrator` 及各 `mcp:<server>` 桥接插件）与 Hook 管道状态。
-- `/events [n]`：查看 `EventBus` 环形缓冲中的生命周期事件时间线（含 `subagent_start` 与 `subagent_end`）。
-- `/usage`、`/sessions`、`/save`、`/load <id>`、`/compact`、`/reset`、`/exit`：与前序阶段一致，其中 `/usage` 会包含子代理汇总回来的 Token 与请求次数。
+### 支持的 JSON-RPC 2.0 方法表
 
-## MCP 配置示例（`.agent/mcp.json`）
+| 方向 | 方法 | 说明 |
+| --- | --- | --- |
+| Client → Agent | `initialize` | 协商 `protocolVersion: 1`，返回 `agentInfo`（`python-agent@0.7.0`）与 `agentCapabilities`（`loadSession`、`embeddedContext`、`sessionCapabilities.list`） |
+| Client → Agent | `session/new` | 按 `cwd` 创建独立会话与 `SessionStore`，自动连接工作区 `.agent/mcp.json` 与传入的 `mcpServers`，落盘初始记录并返回 `{"sessionId"}` |
+| Client → Agent | `session/list` | 汇总磁盘 `SessionStore` 与活跃会话，返回 `{"sessions": [{"sessionId", "cwd", "title", "updatedAt"}]}` |
+| Client → Agent | `session/load` | 加载已持久化 `SessionRecord` 到活跃会话，回放历史 `user_message_chunk` / `agent_message_chunk`，返回 `{"sessionId"}` |
+| Client → Agent | `session/prompt` | 接收 `text` / `resource` 内容块（兼容纯字符串），在工作线程执行一轮对话并流式推送 `session/update`，返回 `{"stopReason": "end_turn" \| "cancelled" \| "max_turn_requests"}` |
+| Client → Agent | `session/cancel` | 通知或请求：立即触发 `cancel_event` 并唤醒阻塞中的权限等待，事务回滚未提交状态 |
+| Client → Agent | `session/close` | 移除活跃会话、取消在途轮次并关闭会话级 `McpManager` 子进程，返回 `{}` |
+| Agent → Client | `session/update` | 实时单向通知：`agent_message_chunk`、`user_message_chunk`、`tool_call`（`pending`）、`tool_call_update`（`completed` / `failed`） |
+| Agent → Client | `session/request_permission` | 双向请求：遇到 `write` / `exec` 工具时向客户端弹出审批选项（`allow_once` / `allow_always` / `reject_once`），默认 **fail-closed** |
 
-在工作目录放置 `.agent/mcp.json`（或通过 `--mcp-config <file>` 指定）：
+标准 JSON-RPC 2.0 错误码：`-32700`（Parse error）、`-32600`（Invalid Request）、`-32601`（Method not found）、`-32602`（Invalid params）、`-32603`（Internal error）。
+
+### 双向通信架构图
+
+```text
+  External Client (T3 Code / Zed / CLI)             python-agent --acp
+  =====================================             ==================
+        |                                                   |
+        |--- 1. initialize (id=1) ------------------------->|  [Reader Loop Thread]
+        |<--    result: protocolVersion=1, capabilities ----|
+        |                                                   |
+        |--- 2. session/new {cwd, mcpServers} (id=2) ------>|  创建 AcpSession + SessionStore + McpManager
+        |<--    result: {sessionId} ------------------------|
+        |                                                   |
+        |--- 3. session/prompt {sessionId, prompt} (id=3) ->|  派发至 Worker Thread（主读线程保持畅通！）
+        |<--    session/update (tool_call: pending) --------|     ├─ EventBus(tool_before)
+        |<--    session/request_permission (id=1) ----------|     ├─ Approver 挂起等待 Condition
+        |---    result: {outcome: selected, allow_once} --->|  Reader Loop 唤醒 Worker Thread
+        |       (或发送 session/cancel 立即中断等待)         |
+        |<--    session/update (tool_call_update) ----------|     ├─ 执行工具 + after_tool 脱敏
+        |<--    session/update (agent_message_chunk ...) ---|     ├─ on_text 逐块推送流式文本
+        |<--    result: {stopReason: "end_turn"} -----------|     └─ 事务提交并落盘 SessionStore
+        |                                                   |
+        |--- 4. session/close {sessionId} (id=4) ---------->|  关闭会话级 McpManager 子进程
+        |<--    result: {} ---------------------------------|
+```
+
+## 外部客户端接入示例
+
+### 1. Zed 编辑器（`settings.json`）
+
+在 Zed 的 `settings.json` 中添加自定义 Agent Server：
 
 ```json
 {
-  "mcpServers": {
-    "demo": {
-      "command": "python3",
-      "args": ["tools/my_mcp_server.py"],
+  "agent_servers": {
+    "Python Coding Agent": {
+      "command": "/ABSOLUTE/PATH/TO/python-agent/.venv/bin/python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/python-agent/main.py",
+        "--acp",
+        "--local",
+        "chat"
+      ],
       "env": {
-        "LOG_LEVEL": "info"
-      },
-      "timeout_seconds": 15
+        "LOCAL_BASE_URL": "http://127.0.0.1:18354/v1",
+        "LOCAL_MODEL": "local/qwen4"
+      }
     }
   }
 }
 ```
 
-工作机制：
-1. 启动时通过 `subprocess.Popen` 在 `workspace_root` 下拉起子进程，使用换行分隔的 **JSON-RPC 2.0 over stdio** 完成 `initialize`（`protocolVersion: "2024-11-05"`）→ `notifications/initialized` → `tools/list`。
-2. 独立后台线程持续读取 `stdout` 并用 `threading.Condition` 按整数 `id` 唤醒等待线程（自动忽略服务端通知，支持可靠单次请求超时与子进程异常退出 EOF 快速报错），另起线程排空 `stderr` 避免管道死锁。
-3. 发现的工具注册为 `mcp__<server_name>__<tool_name>`：`annotations.readOnlyHint == true` 映射为 `read_only` 自动放行，否则映射为 `exec` 默认需要人工审批（无 `approver` 时 fail-closed）。
-4. 退出 REPL 或发生异常时，主入口 `finally` 块调用 `mcp_manager.close_all()` 优雅终止并回收所有 MCP 子进程。
+### 2. T3 Code / 通用 ACP 客户端配置
 
-## SubAgent 委派与并发架构
+任何支持 stdio ACP v1 的客户端（如 T3 Code 自定义 ACP Provider）只需配置启动命令与参数：
 
-`SubAgentPlugin`（`subagent-orchestrator`）向主 Agent 注册两个编排工具：
+- **Command**：`/ABSOLUTE/PATH/TO/python-agent/.venv/bin/python`
+- **Args**：`["/ABSOLUTE/PATH/TO/python-agent/main.py", "--acp", "--local", "chat"]`
+- **连接云端 Anthropic / OpenAI 时**：省略 `--local chat`，在客户端 `env` 中配置 `AGENT_PROTOCOL=anthropic`、`ANTHROPIC_MODEL`、`ANTHROPIC_API_KEY`（或 `OPENAI_MODEL` / `OPENAI_API_KEY`）。
+- **受控自动化场景**：可追加 `--auto-approve` 跳过弹窗审批（`SafetyGuardPlugin` 安全护栏依然默认强制拦截高危命令与敏感文件写入）。
 
-- **`delegate_task`**：委派单个隔离的子任务（参数：`prompt`、`role`、`allow_write`、`max_steps`）。
-- **`run_parallel_tasks`**：通过 `TaskScheduler` 的 `ThreadPoolExecutor` 以有界并发度并行执行多个子任务（参数：`tasks`、`max_concurrency`），**按输入顺序返回结果**且**单个失败绝不拖垮兄弟任务**。
+### 3. CLI 管道快速冒烟验证
 
-核心隔离与安全边界：
-1. **上下文隔离**：每个子代理拥有全新的空 `history` 与独立子 `session_id`，不读取也不污染父会话历史，且不落盘到 `/sessions`。
-2. **角色与步数约束**：支持 `research`、`reviewer`、`implementer` 三种角色提示词；`max_steps` 默认 6，硬上限 8。
-3. **只读优先与审批继承**：默认 `allow_write=False` 仅白名单开放 `runtime_version` / `list_files` / `read_file`；开启 `allow_write=True` 才开放完整 6 个工作区工具并沿用父 `approver`（未配置时 fail-closed）与共享 `HookRegistry`（`safety-guard` + `secret-redactor`）。
-4. **防递归深度护栏**：子代理的 `PluginManager` 永不注册也不放行 `delegate_task` 与 `run_parallel_tasks`，杜绝失控递归展开。
-5. **可观测与预算汇总**：共享线程安全的 `EventBus`（发布 `subagent_start` / `subagent_end`）与 `SessionUsage`（子代理用量实时线程安全 `merge()` 回父会话）。
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"session/list","params":{}}' \
+  | .venv/bin/python main.py --acp --local chat --workspace .
+```
 
 ## 从 Java 对照阅读
 
-`main.py` → `agent.py` → `mcp.py` → `subagent.py` → `events.py` → `hooks.py` → `plugins.py` → `session.py` → `tools.py` → `client.py`
+`main.py` → `acp.py` → `agent.py` → `mcp.py` → `subagent.py` → `events.py` → `hooks.py` → `plugins.py` → `session.py` → `tools.py` → `client.py`
 
-- **`mcp.py`**：对应 Java 的 `ProcessBuilder` + 后台读线程 + `CompletableFuture` 请求关联表；在 Python 中使用 `subprocess.Popen` + `threading.Thread` + `threading.Condition` 显式实现，所有 DTO（`McpServerConfig`、`McpToolInfo`）手写 `__init__`/`__repr__`/`__eq__`（无 `@dataclass` 魔法）。
-- **`subagent.py`**：对应 Java 的 `ExecutorService`（有界 `FixedThreadPool`）+ 隔离 `Agent` 实例；使用标准库 `concurrent.futures.ThreadPoolExecutor` 调度，并通过 `PluginManager(allowed_tools=...)` 实现清晰的白名单能力裁剪。
-- **线程安全共享组件**：`EventBus`、`HookRegistry`、`SessionUsage` 与 `JsonlAuditLogger` 均使用 `threading.Lock`（类似 Java `ReentrantLock` / `synchronized`）保护多线程并发访问。
+- **`acp.py`**：对应 Java 的 `AcpServer`（`BufferedReader` 主读循环 + `synchronized` 写锁 + `ConcurrentHashMap<Object, CompletableFuture<JsonNode>>` 待决响应表 + 独立工作线程执行 `session/prompt`）。Python 中使用 `threading.Lock`、`threading.Condition` 与 `threading.Thread` 直白实现，所有模型类（`AcpSession`、`AcpServer`）显式手写 `__init__`/`__repr__`/`__eq__`（无 `@dataclass` 魔法）。
+- **`TurnCancelledError` + `threading.Event`**：对应 Java 的 `CancellationException` + `AtomicBoolean` 协作式取消标志；在每轮开始、每步推理前后、权限等待以及工具执行前后检查取消状态，配合 `Agent.send()` 原有的 `pending` 副本机制天然实现事务级回滚。
 
 ## 测试
 
 ```sh
-# 零密钥单元测试（Stage 3 工具/沙箱/审批 + 官方 SDK 回环端到端 + Stage 4 会话/压缩 + Stage 5 事件/插件/Hook + Stage 6 MCP/SubAgent）
+# 零密钥全套单元测试（Stage 3 工具/审批 + SDK 回环 + Stage 4 会话/压缩 + Stage 5 事件/插件/Hook + Stage 6 MCP/SubAgent + Stage 7 ACP v1）
 .venv/bin/python -m unittest -v
 
-# 运行 Stage 6 离线演示
+# 运行 Stage 7 离线演示（含 Stage 6 全链路 + Stage 7 ACP v1 os.pipe() 回环演示）
 .venv/bin/python main.py
 
 # 联调本机 Splash（或通过 LOCAL_BASE_URL / LOCAL_MODEL 指定的兼容本地服务）
 SPLASH_TEST=1 .venv/bin/python -m unittest -v
 ```
 
-测试套件包含 `test_agent.py`、`test_session.py`、`test_plugins_hooks.py` 与 `test_mcp_subagent.py`。
+测试套件包含 `test_agent.py`、`test_session.py`、`test_plugins_hooks.py`、`test_mcp_subagent.py` 与 `test_acp.py`。

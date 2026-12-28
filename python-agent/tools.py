@@ -50,16 +50,24 @@ class ToolSpec:
 class ApprovalRequest:
     """提交给审批器（Approver）的一次权限申请。"""
 
-    def __init__(self, tool_name: str, risk: str, summary: str, args: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        tool_name: str,
+        risk: str,
+        summary: str,
+        args: dict[str, Any],
+        call_id: str = "",
+    ) -> None:
         self.tool_name = tool_name
         self.risk = risk
         self.summary = summary
         self.args = args
+        self.call_id = call_id
 
     def __repr__(self) -> str:
         return (
             f"ApprovalRequest(tool_name={self.tool_name!r}, risk={self.risk!r}, "
-            f"summary={self.summary!r}, args={self.args!r})"
+            f"summary={self.summary!r}, args={self.args!r}, call_id={self.call_id!r})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -70,6 +78,7 @@ class ApprovalRequest:
             and self.risk == other.risk
             and self.summary == other.summary
             and self.args == other.args
+            and self.call_id == other.call_id
         )
 
 
@@ -206,7 +215,7 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def build_approval_request(spec: ToolSpec, args: dict[str, Any]) -> ApprovalRequest:
+def build_approval_request(spec: ToolSpec, args: dict[str, Any], call_id: str = "") -> ApprovalRequest:
     """生成给人类阅读的审批摘要。"""
     if spec.name == "write_file":
         path = args.get("path", "")
@@ -226,7 +235,7 @@ def build_approval_request(spec: ToolSpec, args: dict[str, Any]) -> ApprovalRequ
         summary = f"执行命令（超时 {timeout}s）：{command}"
     else:
         summary = f"调用工具 {spec.name}，参数：{args}"
-    return ApprovalRequest(spec.name, spec.risk, summary, dict(args))
+    return ApprovalRequest(spec.name, spec.risk, summary, dict(args), call_id=call_id)
 
 
 def _run_runtime_version(args: dict[str, Any]) -> tuple[str, bool]:

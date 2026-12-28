@@ -1,11 +1,14 @@
 import argparse
+import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from typing import Any
 
+from acp import AcpServer, OPTION_ALLOW_ONCE
 from agent import Agent, AuditEvent, Call, JsonlAuditLogger, Reply, TextCallback, Usage
 from client import Client, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, PROTOCOLS
 from events import EventBus, format_event_line
@@ -178,12 +181,167 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_CONCURRENCY,
         help=f"SubAgent 并发任务上限（默认 {DEFAULT_MAX_CONCURRENCY}，最大 {MAX_ALLOWED_CONCURRENCY}）",
     )
+    parser.add_argument(
+        "--acp",
+        action="store_true",
+        help="以标准 ACP v1 (stdio JSON-RPC 2.0) 服务器模式运行，供外部客户端接入",
+    )
     parser.add_argument("question", nargs="*")
     return parser
 
 
+def _run_acp_loopback_demo(workspace: Path) -> None:
+    """运行 Stage 7 ACP v1 回环演示：基于 os.pipe() 完整走通双向 JSON-RPC 2.0 协议。"""
+    acp_dir = workspace / "acp-demo"
+    acp_dir.mkdir(parents=True, exist_ok=True)
+    acp_sessions = workspace / ".agent" / "acp-sessions"
+
+    def acp_complete(history: list[dict[str, Any]], on_text: TextCallback | None) -> Reply:
+        last = history[-1]
+        if last.get("role") == "user":
+            return Reply(
+                "",
+                [
+                    Call(
+                        "acp-write-1",
+                        "write_file",
+                        {"path": "acp-note.txt", "content": "Hello from Stage 7 ACP v1!\n"},
+                    )
+                ],
+                [{"role": "assistant", "content": "准备写入 acp-note.txt"}],
+                usage=Usage(80, 24),
+                duration_ms=18,
+            )
+        tool_result = str(last.get("content", ""))
+        chunks = ["ACP 写入完成：", tool_result]
+        for chunk in chunks:
+            if on_text is not None:
+                on_text(chunk)
+        full_text = "".join(chunks)
+        return Reply(
+            full_text,
+            [],
+            [{"role": "assistant", "content": full_text}],
+            usage=Usage(90, 26),
+            duration_ms=20,
+        )
+
+    c2s_r, c2s_w = os.pipe()
+    s2c_r, s2c_w = os.pipe()
+    server_in = os.fdopen(c2s_r, "r", encoding="utf-8", buffering=1)
+    client_out = os.fdopen(c2s_w, "w", encoding="utf-8", buffering=1)
+    client_in = os.fdopen(s2c_r, "r", encoding="utf-8", buffering=1)
+    server_out = os.fdopen(s2c_w, "w", encoding="utf-8", buffering=1)
+
+    server = AcpServer(
+        input_stream=server_in,
+        output_stream=server_out,
+        protocol="chat",
+        default_workspace=acp_dir,
+        complete=acp_complete,
+        model="offline-demo",
+        session_dir=acp_sessions,
+        log_stream=io.StringIO(),
+    )
+    thread = threading.Thread(target=server.serve_forever, name="acp-demo-server", daemon=True)
+    thread.start()
+
+    def send_frame(payload: dict[str, Any]) -> None:
+        client_out.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        client_out.flush()
+
+    def read_until_response(target_id: int) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+        updates: list[dict[str, Any]] = []
+        perm_count = 0
+        for raw in client_in:
+            msg = json.loads(raw)
+            if msg.get("method") == "session/update":
+                updates.append(msg["params"]["update"])
+                continue
+            if msg.get("method") == "session/request_permission":
+                perm_count += 1
+                send_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": OPTION_ALLOW_ONCE}},
+                    }
+                )
+                continue
+            if msg.get("id") == target_id:
+                return msg, updates, perm_count
+        raise RuntimeError(f"等待响应 id={target_id} 时流提前结束")
+
+    try:
+        send_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        init_resp, _, _ = read_until_response(1)
+        info = init_resp["result"]["agentInfo"]
+
+        send_frame({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(acp_dir)}})
+        new_resp, _, _ = read_until_response(2)
+        sid = new_resp["result"]["sessionId"]
+
+        send_frame(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": "请创建 acp-note.txt 文件"}],
+                },
+            }
+        )
+        prompt_resp, prompt_updates, perm_count = read_until_response(3)
+        streamed_text = "".join(
+            u["content"]["text"] for u in prompt_updates if u.get("sessionUpdate") == "agent_message_chunk"
+        )
+        update_kinds = [u.get("sessionUpdate", "") for u in prompt_updates]
+
+        send_frame({"jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {"cwd": str(acp_dir)}})
+        list_resp, _, _ = read_until_response(4)
+        listed_ids = [item["sessionId"] for item in list_resp["result"]["sessions"]]
+
+        send_frame(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/load",
+                "params": {"sessionId": sid, "cwd": str(acp_dir)},
+            }
+        )
+        _, replay_updates, _ = read_until_response(5)
+
+        send_frame({"jsonrpc": "2.0", "id": 6, "method": "session/close", "params": {"sessionId": sid}})
+        read_until_response(6)
+
+        print(
+            f"ACP v1 回环演示 · initialize={info['name']}@{info['version']} (v{init_resp['result']['protocolVersion']}) | "
+            f"session={sid}"
+        )
+        print(
+            f"ACP prompt 流式与双向审批 · stopReason={prompt_resp['result']['stopReason']} | "
+            f"request_permission={perm_count} 次 | updates={update_kinds} | 文本={streamed_text}"
+        )
+        print(
+            f"ACP 会话管理 · session/list={len(listed_ids)} 条 | "
+            f"session/load 回放={len(replay_updates)} 块 | session/close=ok"
+        )
+    finally:
+        try:
+            client_out.close()
+        except OSError:
+            pass
+        thread.join(timeout=3.0)
+        for handle in (client_in, server_in, server_out):
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def run_offline_demo() -> None:
-    """运行 Stage 6 离线演示：真实 stdio MCP + 脱敏/安全 Hook + 并发 SubAgent + 会话/压缩 + 事件时间线。"""
+    """运行 Stage 7 离线演示：Stage 6 完整链路（MCP/Hook/SubAgent/会话压缩）+ Stage 7 ACP v1 回环演示。"""
     with tempfile.TemporaryDirectory(prefix="agent-demo-") as tmp_dir:
         workspace = Path(tmp_dir)
         (workspace / "hello.txt").write_text("Hello stage-6-mcp-subagent world!\n", encoding="utf-8")
@@ -426,6 +584,7 @@ def run_offline_demo() -> None:
             print("用量统计（/usage）·", format_usage_line(resumed_agent))
             decisions = ", ".join(f"{e.tool_name}={e.decision}" for e in audit_events)
             print(f"审计记录 · 共 {len(audit_events)} 条（{decisions}）")
+            _run_acp_loopback_demo(workspace)
         finally:
             mcp_manager.close_all()
 
@@ -456,6 +615,60 @@ def main() -> None:
         parser.error("协议应为 chat、responses 或 anthropic")
 
     workspace_root = resolve_workspace_root(args.workspace)
+    if args.acp:
+        # 提前校验模型连接配置，缺失 API Key 时立即在 stderr 报错退出，不污染 stdout。
+        probe_client = Client.configure(
+            protocol,
+            bool(args.local),
+            timeout=args.timeout,
+            max_retries=args.max_retries,
+            base_url=args.base_url or None,
+            model=args.model or None,
+        )
+
+        def build_session_complete(
+            session_plugins: PluginManager,
+            _session_cwd: Path,
+        ) -> tuple[Any, Client, str]:
+            session_client = Client.configure(
+                protocol,
+                bool(args.local),
+                timeout=args.timeout,
+                max_retries=args.max_retries,
+                base_url=args.base_url or None,
+                model=args.model or None,
+                tool_provider=session_plugins.all_tool_specs,
+            )
+            return session_client.complete, session_client, session_client.model
+
+        audit_logger = JsonlAuditLogger(args.audit_log) if args.audit_log else None
+        print(
+            f"[acp] Python Coding Agent ACP v1 server ready "
+            f"(protocol={protocol}, model={probe_client.model}, workspace={workspace_root})",
+            file=sys.stderr,
+            flush=True,
+        )
+        acp_server = AcpServer(
+            input_stream=sys.stdin,
+            output_stream=sys.stdout,
+            protocol=protocol,
+            default_workspace=workspace_root,
+            complete_factory=build_session_complete,
+            model=probe_client.model,
+            session_dir=args.session_dir or None,
+            auto_approve=args.auto_approve,
+            audit_logger=audit_logger,
+            max_context_tokens=args.max_context_tokens,
+            max_concurrency=args.max_concurrency,
+            no_default_plugins=args.no_default_plugins,
+            trace_events=args.trace_events,
+            hooks_path=args.hooks or None,
+            mcp_config_path=args.mcp_config or None,
+            log_stream=sys.stderr,
+        )
+        acp_server.serve_forever()
+        return
+
     event_bus = EventBus()
     hook_registry = HookRegistry()
     plugin_manager = PluginManager(event_bus=event_bus, hook_registry=hook_registry)
