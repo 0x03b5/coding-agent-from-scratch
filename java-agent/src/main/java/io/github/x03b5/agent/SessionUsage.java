@@ -17,6 +17,21 @@ public record SessionUsage(long requests, long inputTokens, long outputTokens, l
                 totalLatencyMs + latency);
     }
 
+    /**
+     * 合并另一段会话/子代理累计的请求数、Token 与耗时统计。
+     */
+    public SessionUsage merge(SessionUsage other) {
+        if (other == null || other.equals(ZERO)) {
+            return this;
+        }
+        return new SessionUsage(
+                requests + Math.max(0, other.requests),
+                inputTokens + Math.max(0, other.inputTokens),
+                outputTokens + Math.max(0, other.outputTokens),
+                totalTokens + Math.max(0, other.totalTokens),
+                totalLatencyMs + Math.max(0, other.totalLatencyMs));
+    }
+
     public String format() {
         return String.format(
                 "会话统计：请求 %d 次 | 输入 %d tokens | 输出 %d tokens | 总计 %d tokens | 累计耗时 %d ms",

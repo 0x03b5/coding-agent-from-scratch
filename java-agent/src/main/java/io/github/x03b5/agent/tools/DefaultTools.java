@@ -25,4 +25,15 @@ public final class DefaultTools {
                 new ShellTool(workspace)
         );
     }
+
+    /**
+     * 仅返回只读内置工具（供只读子代理等受限场景使用）。
+     */
+    public static List<AgentTool> createReadOnly(Workspace workspace) {
+        return List.of(
+                new RuntimeVersionTool(),
+                new ListFilesTool(workspace),
+                new ReadFileTool(workspace)
+        );
+    }
 }

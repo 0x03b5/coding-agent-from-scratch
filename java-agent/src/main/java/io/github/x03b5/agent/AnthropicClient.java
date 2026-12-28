@@ -126,21 +126,39 @@ public final class AnthropicClient implements LlmClient {
     }
 
     private static Tool toAnthropicTool(AgentTool tool) {
-        var schema = tool.inputSchema();
-        var propsBuilder = Tool.InputSchema.Properties.builder();
-        for (var entry : schema.properties().entrySet()) {
-            JsonNode propNode = SdkSupport.JSON.valueToTree(entry.getValue());
-            propsBuilder.putAdditionalProperty(entry.getKey(), JsonValue.fromJsonNode(propNode));
+        JsonNode schema = tool.rawInputSchema();
+        if (schema == null || !schema.isObject()) {
+            schema = io.github.x03b5.agent.dto.ToolSchema.emptyObjectNode();
         }
-        var inputSchema = Tool.InputSchema.builder()
-                .properties(propsBuilder.build())
-                .required(schema.required())
-                .putAdditionalProperty("additionalProperties", JsonValue.from(schema.additionalProperties()))
-                .build();
+        var propsBuilder = Tool.InputSchema.Properties.builder();
+        JsonNode propertiesNode = schema.get("properties");
+        if (propertiesNode != null && propertiesNode.isObject()) {
+            for (var entry : propertiesNode.properties()) {
+                propsBuilder.putAdditionalProperty(entry.getKey(), JsonValue.fromJsonNode(entry.getValue()));
+            }
+        }
+        var inputSchemaBuilder = Tool.InputSchema.builder()
+                .properties(propsBuilder.build());
+        JsonNode requiredNode = schema.get("required");
+        if (requiredNode != null && requiredNode.isArray()) {
+            List<String> required = new ArrayList<>();
+            for (JsonNode item : requiredNode) {
+                if (item.isTextual()) {
+                    required.add(item.asText());
+                }
+            }
+            inputSchemaBuilder.required(required);
+        }
+        for (var entry : schema.properties()) {
+            String key = entry.getKey();
+            if (!"type".equals(key) && !"properties".equals(key) && !"required".equals(key)) {
+                inputSchemaBuilder.putAdditionalProperty(key, JsonValue.fromJsonNode(entry.getValue()));
+            }
+        }
         return Tool.builder()
                 .name(tool.name())
                 .description(tool.description())
-                .inputSchema(inputSchema)
+                .inputSchema(inputSchemaBuilder.build())
                 .build();
     }
 

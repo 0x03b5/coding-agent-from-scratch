@@ -1,15 +1,23 @@
 package io.github.x03b5.agent;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.events.AgentEvent;
 import io.github.x03b5.agent.events.EventBus;
 import io.github.x03b5.agent.hooks.HookRegistry;
 import io.github.x03b5.agent.hooks.ShellHookLoader;
+import io.github.x03b5.agent.mcp.McpConfigLoader;
+import io.github.x03b5.agent.mcp.McpDemoServer;
+import io.github.x03b5.agent.mcp.McpManager;
 import io.github.x03b5.agent.plugins.ConsoleTracerPlugin;
 import io.github.x03b5.agent.plugins.PluginManager;
 import io.github.x03b5.agent.plugins.SafetyGuardPlugin;
 import io.github.x03b5.agent.plugins.SecretRedactorPlugin;
+import io.github.x03b5.agent.subagent.SubAgentPlugin;
+import io.github.x03b5.agent.subagent.SubAgentRunner;
+import io.github.x03b5.agent.subagent.TaskScheduler;
 import io.github.x03b5.agent.tools.AgentTool;
 import io.github.x03b5.agent.tools.DefaultTools;
 import io.github.x03b5.agent.tools.Workspace;
@@ -40,6 +48,7 @@ public class AgentContext {
     }
 
     record CliOptions(
+            boolean help,
             boolean stream,
             boolean local,
             boolean interactive,
@@ -57,6 +66,8 @@ public class AgentContext {
             Path hooksPath,
             boolean traceEvents,
             boolean noDefaultPlugins,
+            Path mcpConfigPath,
+            int maxConcurrency,
             List<String> positional) {
     }
 
@@ -66,6 +77,10 @@ public class AgentContext {
             return;
         }
         CliOptions options = parseArgs(args);
+        if (options.help()) {
+            printHelp();
+            return;
+        }
         var positional = new ArrayList<>(options.positional());
 
         String protocol = options.local() ? (positional.isEmpty() ? "chat" : positional.removeFirst())
@@ -88,6 +103,10 @@ public class AgentContext {
                 ? Optional.of(ShellHookLoader.load(options.hooksPath(), workspace.root(), hookRegistry))
                 : ShellHookLoader.loadDefaultIfPresent(workspace.root(), hookRegistry);
 
+        Optional<McpConfigLoader.LoadResult> mcpConfigLoaded = options.mcpConfigPath() != null
+                ? Optional.of(McpConfigLoader.load(options.mcpConfigPath()))
+                : McpConfigLoader.loadDefaultIfPresent(workspace.root());
+
         ToolApprover approver = options.autoApprove() ? ToolApprover.ALLOW_ALL : interactiveApprover();
         AuditLogger auditLogger = options.auditLogPath() == null
                 ? AuditLogger.NOOP
@@ -109,6 +128,10 @@ public class AgentContext {
             endpointSummary = remoteConfig.baseUrl() + " (" + remoteConfig.model() + ")";
         }
 
+        var subAgentRunner = new SubAgentRunner(client, workspace, approver, auditLogger, eventBus, hookRegistry);
+        var taskScheduler = new TaskScheduler(subAgentRunner, options.maxConcurrency());
+        pluginManager.register(new SubAgentPlugin(taskScheduler));
+
         Path sessionDir = options.sessionDir() != null
                 ? options.sessionDir()
                 : workspace.root().resolve(".agent").resolve("sessions");
@@ -123,165 +146,230 @@ public class AgentContext {
                 ? options.sessionId()
                 : SessionStore.generateSessionId();
 
-        var agent = new Agent(
-                client, pluginManager, approver, auditLogger, compactor, sessionStore, initialSessionId, protocol, resolvedModel);
-
-        boolean resumed = false;
-        if (sessionStore != null) {
-            if (options.sessionId() != null) {
-                resumed = agent.loadSession(options.sessionId());
-            } else if (options.resume()) {
-                Optional<SessionRecord> latest = sessionStore.findLatest();
-                if (latest.isPresent()) {
-                    agent.restore(latest.get());
-                    resumed = true;
-                }
+        try (var mcpManager = new McpManager()) {
+            if (mcpConfigLoaded.isPresent()) {
+                mcpManager.connectAll(mcpConfigLoaded.get().servers(), workspace.root(), pluginManager);
             }
-        }
 
-        if (!positional.isEmpty()) {
-            ask(agent, String.join(" ", positional), options.stream());
-        }
-        if (!options.interactive() && !positional.isEmpty()) {
-            return;
-        }
+            var agent = new Agent(
+                    client, pluginManager, approver, auditLogger, compactor, sessionStore, initialSessionId, protocol, resolvedModel);
+            subAgentRunner.setUsageCallback(agent::recordExternalUsage);
+            subAgentRunner.setParentSessionIdSupplier(agent::sessionId);
 
-        IO.println("工作目录：" + workspace.root());
-        IO.println("模型配置：" + endpointSummary);
-        IO.println("会话配置：id=" + agent.sessionId()
-                + ", dir=" + sessionStore.directory()
-                + ", maxContext=" + options.maxContextTokens());
-        IO.println("扩展配置：plugins=" + pluginManager.plugins().size()
-                + ", beforeHooks=" + hookRegistry.beforeToolHookCount()
-                + ", afterHooks=" + hookRegistry.afterToolHookCount()
-                + ", listeners=" + eventBus.listenerCount()
-                + shellHooksLoaded.map(r -> ", shellHooks=" + r.source() + "(" + r.totalCount() + ")").orElse(""));
-        if (resumed) {
-            IO.println("已恢复历史会话：" + agent.contextStats().format() + " | " + agent.usage().format());
-        }
-        IO.println("SDK 配置：timeout=" + options.timeout().toSeconds() + "s, maxRetries=" + options.maxRetries()
-                + (options.auditLogPath() == null ? "" : ", auditLog=" + options.auditLogPath().toAbsolutePath().normalize()));
-        if (options.autoApprove()) {
-            IO.println("注意：已启用 --auto-approve，写入与 Shell 工具将自动放行（safety-guard 插件仍会拦截高危操作）。");
-        }
-        IO.println("多轮对话（" + protocol + "），命令：/usage /compact /sessions /save /load <id> /plugins /events /reset /exit");
-        while (true) {
-            String input = IO.readln("你> ");
-            if (input == null || input.equals("/exit")) return;
-            if (input.isBlank()) continue;
-            if (input.equals("/usage")) {
-                IO.println("当前会话：" + agent.sessionId());
-                IO.println(agent.usage().format());
-                IO.println(agent.contextStats().format());
-                continue;
-            }
-            if (input.equals("/plugins")) {
-                IO.println(pluginManager.formatSummary());
-                shellHooksLoaded.ifPresent(r -> IO.println(
-                        "外部 Shell Hook：" + r.source() + "（before_tool=" + r.beforeCount()
-                                + ", after_tool=" + r.afterCount() + "）"));
-                continue;
-            }
-            if (input.equals("/events") || input.startsWith("/events ")) {
-                int limit = EventBus.DEFAULT_BUFFER_SIZE;
-                String arg = input.length() > 7 ? input.substring(7).trim() : "";
-                if (!arg.isEmpty()) {
-                    try {
-                        limit = parsePositiveInt(arg, "/events");
-                    } catch (IllegalArgumentException e) {
-                        IO.println("用法：/events [条数]");
-                        continue;
+            boolean resumed = false;
+            if (sessionStore != null) {
+                if (options.sessionId() != null) {
+                    resumed = agent.loadSession(options.sessionId());
+                } else if (options.resume()) {
+                    Optional<SessionRecord> latest = sessionStore.findLatest();
+                    if (latest.isPresent()) {
+                        agent.restore(latest.get());
+                        resumed = true;
                     }
                 }
-                List<AgentEvent> events = agent.eventBus().recentEvents(limit);
-                if (events.isEmpty()) {
-                    IO.println("暂无已记录的生命周期事件。");
-                } else {
-                    IO.println("最近生命周期事件（" + events.size() + " 条）：");
-                    for (AgentEvent event : events) {
-                        IO.println("  " + event.format());
-                    }
-                }
-                continue;
             }
-            if (input.equals("/compact")) {
-                try {
-                    CompactionResult result = agent.compact();
-                    if (result.compacted()) {
-                        IO.println(String.format(
-                                "上下文已压缩：消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
-                                result.beforeMessages(), result.afterMessages(),
-                                result.beforeTokens(), result.afterTokens()));
-                    } else {
-                        IO.println(String.format(
-                                "当前轮次不足，无需压缩（消息 %d 条，估算 ~%d tokens）。",
-                                result.beforeMessages(), result.beforeTokens()));
-                    }
-                } catch (IOException | IllegalStateException e) {
-                    System.err.println("压缩失败：" + e.getMessage());
-                }
-                continue;
+
+            if (!positional.isEmpty()) {
+                ask(agent, String.join(" ", positional), options.stream());
             }
-            if (input.equals("/sessions")) {
-                try {
-                    List<SessionSummary> sessions = sessionStore.list();
-                    if (sessions.isEmpty()) {
-                        IO.println("暂无已保存的会话（目录：" + sessionStore.directory() + "）。");
-                    } else {
-                        for (SessionSummary s : sessions) {
-                            String marker = s.sessionId().equals(agent.sessionId()) ? "* " : "  ";
-                            IO.println(String.format(
-                                    "%s%s | 更新=%s | 消息=%d | 总Token=%d | 压缩=%d",
-                                    marker, s.sessionId(), s.updatedAt(),
-                                    s.messageCount(), s.totalTokens(), s.compactions()));
+            if (!options.interactive() && !positional.isEmpty()) {
+                return;
+            }
+
+            IO.println("工作目录：" + workspace.root());
+            IO.println("模型配置：" + endpointSummary);
+            IO.println("会话配置：id=" + agent.sessionId()
+                    + ", dir=" + sessionStore.directory()
+                    + ", maxContext=" + options.maxContextTokens());
+            IO.println("扩展配置：plugins=" + pluginManager.plugins().size()
+                    + ", beforeHooks=" + hookRegistry.beforeToolHookCount()
+                    + ", afterHooks=" + hookRegistry.afterToolHookCount()
+                    + ", listeners=" + eventBus.listenerCount()
+                    + ", mcpServers=" + mcpManager.connectedServerCount() + "/" + mcpManager.listServers().size()
+                    + ", mcpTools=" + mcpManager.listTools().size()
+                    + ", maxConcurrency=" + taskScheduler.maxConcurrency()
+                    + shellHooksLoaded.map(r -> ", shellHooks=" + r.source() + "(" + r.totalCount() + ")").orElse(""));
+            if (resumed) {
+                IO.println("已恢复历史会话：" + agent.contextStats().format() + " | " + agent.usage().format());
+            }
+            IO.println("SDK 配置：timeout=" + options.timeout().toSeconds() + "s, maxRetries=" + options.maxRetries()
+                    + (options.auditLogPath() == null ? "" : ", auditLog=" + options.auditLogPath().toAbsolutePath().normalize()));
+            if (options.autoApprove()) {
+                IO.println("注意：已启用 --auto-approve，写入与 Shell 工具将自动放行（safety-guard 插件仍会拦截高危操作）。");
+            }
+            IO.println("多轮对话（" + protocol + "），命令：/usage /compact /sessions /save /load <id> /plugins /events /mcp /tasks /reset /exit");
+            while (true) {
+                String input = IO.readln("你> ");
+                if (input == null || input.equals("/exit")) return;
+                if (input.isBlank()) continue;
+                if (input.equals("/usage")) {
+                    IO.println("当前会话：" + agent.sessionId());
+                    IO.println(agent.usage().format());
+                    IO.println(agent.contextStats().format());
+                    continue;
+                }
+                if (input.equals("/plugins")) {
+                    IO.println(pluginManager.formatSummary());
+                    shellHooksLoaded.ifPresent(r -> IO.println(
+                            "外部 Shell Hook：" + r.source() + "（before_tool=" + r.beforeCount()
+                                    + ", after_tool=" + r.afterCount() + "）"));
+                    continue;
+                }
+                if (input.equals("/mcp")) {
+                    mcpConfigLoaded.ifPresent(r -> IO.println("MCP 配置文件：" + r.source()));
+                    IO.println(mcpManager.formatSummary());
+                    continue;
+                }
+                if (input.equals("/tasks") || input.startsWith("/tasks ")) {
+                    int limit = TaskScheduler.DEFAULT_HISTORY_SIZE;
+                    String arg = input.length() > 6 ? input.substring(6).trim() : "";
+                    if (!arg.isEmpty()) {
+                        try {
+                            limit = parsePositiveInt(arg, "/tasks");
+                        } catch (IllegalArgumentException e) {
+                            IO.println("用法：/tasks [条数]");
+                            continue;
                         }
                     }
-                } catch (IOException e) {
-                    System.err.println("读取会话列表失败：" + e.getMessage());
+                    IO.println(taskScheduler.formatHistory(limit));
+                    continue;
                 }
-                continue;
-            }
-            if (input.equals("/save")) {
-                try {
-                    Path saved = agent.saveSession();
-                    IO.println("已保存会话 " + agent.sessionId() + " -> " + saved);
-                } catch (IOException e) {
-                    System.err.println("保存会话失败：" + e.getMessage());
+                if (input.equals("/events") || input.startsWith("/events ")) {
+                    int limit = EventBus.DEFAULT_BUFFER_SIZE;
+                    String arg = input.length() > 7 ? input.substring(7).trim() : "";
+                    if (!arg.isEmpty()) {
+                        try {
+                            limit = parsePositiveInt(arg, "/events");
+                        } catch (IllegalArgumentException e) {
+                            IO.println("用法：/events [条数]");
+                            continue;
+                        }
+                    }
+                    List<AgentEvent> events = agent.eventBus().recentEvents(limit);
+                    if (events.isEmpty()) {
+                        IO.println("暂无已记录的生命周期事件。");
+                    } else {
+                        IO.println("最近生命周期事件（" + events.size() + " 条）：");
+                        for (AgentEvent event : events) {
+                            IO.println("  " + event.format());
+                        }
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if (input.equals("/load") || input.startsWith("/load ")) {
-                String targetId = input.length() > 5 ? input.substring(5).trim() : "";
-                if (targetId.isEmpty()) {
-                    IO.println("用法：/load <session-id>");
+                if (input.equals("/compact")) {
+                    try {
+                        CompactionResult result = agent.compact();
+                        if (result.compacted()) {
+                            IO.println(String.format(
+                                    "上下文已压缩：消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
+                                    result.beforeMessages(), result.afterMessages(),
+                                    result.beforeTokens(), result.afterTokens()));
+                        } else {
+                            IO.println(String.format(
+                                    "当前轮次不足，无需压缩（消息 %d 条，估算 ~%d tokens）。",
+                                    result.beforeMessages(), result.beforeTokens()));
+                        }
+                    } catch (IOException | IllegalStateException e) {
+                        System.err.println("压缩失败：" + e.getMessage());
+                    }
+                    continue;
+                }
+                if (input.equals("/sessions")) {
+                    try {
+                        List<SessionSummary> sessions = sessionStore.list();
+                        if (sessions.isEmpty()) {
+                            IO.println("暂无已保存的会话（目录：" + sessionStore.directory() + "）。");
+                        } else {
+                            for (SessionSummary s : sessions) {
+                                String marker = s.sessionId().equals(agent.sessionId()) ? "* " : "  ";
+                                IO.println(String.format(
+                                        "%s%s | 更新=%s | 消息=%d | 总Token=%d | 压缩=%d",
+                                        marker, s.sessionId(), s.updatedAt(),
+                                        s.messageCount(), s.totalTokens(), s.compactions()));
+                            }
+                        }
+                    } catch (IOException e) {
+                        System.err.println("读取会话列表失败：" + e.getMessage());
+                    }
+                    continue;
+                }
+                if (input.equals("/save")) {
+                    try {
+                        Path saved = agent.saveSession();
+                        IO.println("已保存会话 " + agent.sessionId() + " -> " + saved);
+                    } catch (IOException e) {
+                        System.err.println("保存会话失败：" + e.getMessage());
+                    }
+                    continue;
+                }
+                if (input.equals("/load") || input.startsWith("/load ")) {
+                    String targetId = input.length() > 5 ? input.substring(5).trim() : "";
+                    if (targetId.isEmpty()) {
+                        IO.println("用法：/load <session-id>");
+                        continue;
+                    }
+                    try {
+                        if (agent.loadSession(targetId)) {
+                            IO.println("已加载会话 " + agent.sessionId() + "（已清空本会话已记住的工具授权）。");
+                            IO.println(agent.contextStats().format());
+                        } else {
+                            IO.println("未找到会话：" + targetId);
+                        }
+                    } catch (IllegalArgumentException | IOException e) {
+                        System.err.println("加载会话失败：" + e.getMessage());
+                    }
+                    continue;
+                }
+                if (input.equals("/reset")) {
+                    agent.reset();
+                    IO.println("已清空上下文、用量统计与本会话已记住的工具授权。");
                     continue;
                 }
                 try {
-                    if (agent.loadSession(targetId)) {
-                        IO.println("已加载会话 " + agent.sessionId() + "（已清空本会话已记住的工具授权）。");
-                        IO.println(agent.contextStats().format());
-                    } else {
-                        IO.println("未找到会话：" + targetId);
-                    }
-                } catch (IllegalArgumentException | IOException e) {
-                    System.err.println("加载会话失败：" + e.getMessage());
+                    ask(agent, input, options.stream());
+                } catch (IOException | IllegalStateException e) {
+                    System.err.println("本轮未保存：" + e.getMessage());
                 }
-                continue;
-            }
-            if (input.equals("/reset")) {
-                agent.reset();
-                IO.println("已清空上下文、用量统计与本会话已记住的工具授权。");
-                continue;
-            }
-            try {
-                ask(agent, input, options.stream());
-            } catch (IOException | IllegalStateException e) {
-                System.err.println("本轮未保存：" + e.getMessage());
             }
         }
     }
 
+    static void printHelp() {
+        IO.println("""
+                Java Coding Agent (stage-6-mcp-subagent)
+
+                用法：
+                  mvn -q compile exec:java                              # 运行 Stage 6 离线演示（无需 API Key）
+                  mvn -q compile exec:java -Dexec.args="[选项] [协议] [问题]"
+
+                核心选项：
+                  -h, --help                     打印本帮助信息
+                  --local                        连接本地兼容模型服务（默认 Splash http://127.0.0.1:18354/v1，模型 local/qwen4）
+                  --base-url <url>               自定义接口地址（优先级高于环境变量）
+                  --model <name>                 自定义模型名称（优先级高于环境变量）
+                  --interactive                  即使传入了初始问题也继续进入交互式 REPL
+                  --no-stream                    禁用流式输出
+                  --workspace <dir>              指定工作目录沙箱（默认当前目录 .）
+                  --auto-approve                 自动允许写入/Shell/非只读 MCP 工具（safety-guard Hook 仍生效）
+                  --audit-log <file>             将工具审计事件写入指定 JSONL 文件
+                  --timeout <seconds>            SDK 请求超时秒数（默认 120）
+                  --max-retries <n>              SDK 最大重试次数（默认 3）
+                  --session <id>                 指定或恢复会话 ID
+                  --session-dir <dir>            会话文件目录（默认 <workspace>/.agent/sessions）
+                  --resume                       自动恢复最近一次保存的会话
+                  --max-context-tokens <n>       上下文 Token 预算上限（默认 32000）
+                  --hooks <file>                 显式加载 Shell Hook 配置（默认自动探测 .agent/hooks.json）
+                  --trace-events                 启用 console-tracer 插件向 stderr 输出实时事件
+                  --no-default-plugins           禁用默认安全插件（safety-guard 与 secret-redactor）
+                  --mcp-config <file>            显式加载 MCP 配置文件（默认自动探测 .agent/mcp.json）
+                  --max-concurrency <n>          子代理并发调度上限（1~5，默认 3）
+
+                REPL 命令：
+                  /mcp /tasks [n] /plugins /events [n] /usage /compact /sessions /save /load <id> /reset /exit""");
+    }
+
     static CliOptions parseArgs(String[] args) {
+        boolean help = false;
         boolean stream = true;
         boolean local = false;
         boolean interactive = false;
@@ -299,11 +387,14 @@ public class AgentContext {
         Path hooksPath = null;
         boolean traceEvents = false;
         boolean noDefaultPlugins = false;
+        Path mcpConfigPath = null;
+        int maxConcurrency = TaskScheduler.DEFAULT_MAX_CONCURRENCY;
         var positional = new ArrayList<String>();
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             switch (arg) {
+                case "-h", "--help" -> help = true;
                 case "--no-stream" -> stream = false;
                 case "--local" -> local = true;
                 case "--interactive" -> interactive = true;
@@ -322,6 +413,9 @@ public class AgentContext {
                 case "--max-context-tokens" -> maxContextTokens = parsePositiveInt(
                         requireFlagValue(args, ++i, "--max-context-tokens"), "--max-context-tokens");
                 case "--hooks" -> hooksPath = Path.of(requireFlagValue(args, ++i, "--hooks"));
+                case "--mcp-config" -> mcpConfigPath = Path.of(requireFlagValue(args, ++i, "--mcp-config"));
+                case "--max-concurrency" -> maxConcurrency = parseConcurrency(
+                        requireFlagValue(args, ++i, "--max-concurrency"));
                 default -> {
                     if (arg.startsWith("--workspace=")) {
                         workspacePath = Path.of(requireInlineValue(arg, "--workspace="));
@@ -344,6 +438,10 @@ public class AgentContext {
                                 requireInlineValue(arg, "--max-context-tokens="), "--max-context-tokens");
                     } else if (arg.startsWith("--hooks=")) {
                         hooksPath = Path.of(requireInlineValue(arg, "--hooks="));
+                    } else if (arg.startsWith("--mcp-config=")) {
+                        mcpConfigPath = Path.of(requireInlineValue(arg, "--mcp-config="));
+                    } else if (arg.startsWith("--max-concurrency=")) {
+                        maxConcurrency = parseConcurrency(requireInlineValue(arg, "--max-concurrency="));
                     } else {
                         positional.add(arg);
                     }
@@ -351,6 +449,7 @@ public class AgentContext {
             }
         }
         return new CliOptions(
+                help,
                 stream,
                 local,
                 interactive,
@@ -368,6 +467,8 @@ public class AgentContext {
                 hooksPath,
                 traceEvents,
                 noDefaultPlugins,
+                mcpConfigPath,
+                maxConcurrency,
                 List.copyOf(positional));
     }
 
@@ -409,6 +510,15 @@ public class AgentContext {
 
     private static Duration parseTimeoutSeconds(String raw) {
         return Duration.ofSeconds(parsePositiveInt(raw, "--timeout"));
+    }
+
+    private static int parseConcurrency(String raw) {
+        int value = parsePositiveInt(raw, "--max-concurrency");
+        if (value > TaskScheduler.MAX_ALLOWED_CONCURRENCY) {
+            throw new IllegalArgumentException(
+                    "--max-concurrency 不能超过 " + TaskScheduler.MAX_ALLOWED_CONCURRENCY + "：" + value);
+        }
+        return value;
     }
 
     private static int parsePositiveInt(String raw, String flag) {
@@ -537,16 +647,23 @@ public class AgentContext {
     }
 
     /**
-     * 离线演示（stage-5-events-hooks）：在临时目录内完整演练
-     * 插件与事件总线（safety-guard + secret-redactor）→ read_file 自动脱敏密钥 →
-     * safety-guard 拦截 rm -rf / → 权限审批与写入 → 会话落盘/跨实例恢复 → 上下文压缩 → /plugins 与事件时间线。
+     * 离线演示（stage-6-mcp-subagent）：在临时目录内完整演练
+     * 真实 stdio MCP Server 握手与工具调用（mcp__demo__word_count）→
+     * secret-redactor 脱敏 + safety-guard 拦截 rm -rf / →
+     * run_parallel_tasks 有界并发调度 2 个只读子代理并汇总 Token 到父级 /usage →
+     * 输出 /mcp、/tasks、/plugins、/usage 与含 subagent_start/subagent_end 的事件时间线，最后自动关闭 MCP 进程。
      */
     private static void runOfflineDemo() throws IOException, InterruptedException {
-        Path tempDir = Files.createTempDirectory("java-agent-stage-5-demo-");
+        Path tempDir = Files.createTempDirectory("java-agent-stage-6-demo-");
         try {
             Files.writeString(tempDir.resolve("README.txt"),
-                    "Hello from stage-5-events-hooks demo!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n",
+                    "Hello from stage-6-mcp-subagent demo!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n",
                     StandardCharsets.UTF_8);
+            Files.createDirectories(tempDir.resolve("src"));
+            Files.writeString(tempDir.resolve("src/App.java"),
+                    "public class App {\n    public static void main(String[] args) {\n        System.out.println(\"stage-6 ready\");\n    }\n}\n",
+                    StandardCharsets.UTF_8);
+
             Path auditFile = tempDir.resolve("audit.jsonl");
             Path sessionDir = tempDir.resolve(".agent/sessions");
             Workspace workspace = new Workspace(tempDir);
@@ -560,9 +677,6 @@ public class AgentContext {
             pluginManager.register(new SafetyGuardPlugin());
             pluginManager.register(new SecretRedactorPlugin());
 
-            IO.println("离线演示（stage-5-events-hooks）：模型回复为脚本模拟，事件总线、插件、Hook、审批、会话落盘/恢复、压缩与审计均为真实执行，无需 API Key。");
-            IO.println("临时工作目录：" + workspace.root());
-
             ToolApprover demoApprover = request -> {
                 ApprovalDecision decision = switch (request.toolName()) {
                     case "write_file" -> ApprovalDecision.ALLOW_ONCE;
@@ -573,72 +687,59 @@ public class AgentContext {
                 return decision;
             };
 
-            // 1. 首个 Agent 执行 3 轮对话：演示 secret-redactor 脱敏、safety-guard 拦截 rm -rf /、审批写入与拒绝
-            var agent1 = new Agent(
-                    AgentContext::demoReply, pluginManager, demoApprover, auditLogger,
-                    compactor, sessionStore, "demo-session", "demo", "offline-mock");
-            agent1.send("检查当前工作目录，读取 README.txt，尝试危险命令 rm -rf /，再创建 notes.txt 并尝试修改 README.txt。");
-            agent1.send("总结一下当前工作目录中的关键文件与安全防护效果。");
-            agent1.send("接下来还需要注意哪些风险控制？");
+            LlmClient demoClient = AgentContext::demoReply;
+            var subAgentRunner = new SubAgentRunner(demoClient, workspace, demoApprover, auditLogger, eventBus, hookRegistry);
+            var taskScheduler = new TaskScheduler(subAgentRunner, 2);
+            pluginManager.register(new SubAgentPlugin(taskScheduler));
 
-            IO.println("\n[阶段 A] Hook 脱敏与拦截效果验证：");
-            agent1.history().stream()
-                    .filter(m -> m instanceof ToolResults)
-                    .map(m -> (ToolResults) m)
-                    .flatMap(tr -> tr.results().stream())
-                    .forEach(r -> {
-                        if (r.toolUseId().equals("demo-2")) {
-                            IO.println("  read_file 脱敏后回填给模型的内容：" + r.content().replace("\n", " | "));
-                        } else if (r.toolUseId().equals("demo-3")) {
-                            IO.println("  safety-guard 拦截结果（未进入审批）：" + r.content());
-                        }
-                    });
+            IO.println("离线演示（stage-6-mcp-subagent）：模型回复为脚本模拟，MCP stdio 进程通信、虚拟线程子代理并发调度、事件总线、插件、Hook、审批与审计均为真实执行，无需 API Key。");
+            IO.println("临时工作目录：" + workspace.root());
 
-            IO.println("\n[阶段 B] 首个 Agent 已自动持久化会话：");
-            for (SessionSummary s : sessionStore.list()) {
-                IO.println("  会话文件：" + s.sessionId() + ".json | 消息=" + s.messageCount()
-                        + " | 累计Token=" + s.totalTokens() + " | 压缩次数=" + s.compactions());
+            try (var mcpManager = new McpManager()) {
+                // 1. 启动零外部依赖的本地 Java MCP Server 并完成真实 stdio JSON-RPC 2.0 握手与工具注册
+                mcpManager.connectServer(McpDemoServer.serverConfig("demo", false, 15), workspace.root(), pluginManager);
+
+                var agent = new Agent(
+                        demoClient, pluginManager, demoApprover, auditLogger,
+                        compactor, sessionStore, "demo-stage6", "demo", "offline-mock");
+                subAgentRunner.setUsageCallback(agent::recordExternalUsage);
+                subAgentRunner.setParentSessionIdSupplier(agent::sessionId);
+
+                List<Message> history = agent.send(
+                        "读取 README.txt，使用 MCP 工具统计文本词数，测试 safety-guard 拦截危险命令，并并发委派 2 个只读子代理检查文档与代码。");
+
+                IO.println("\n[阶段 A] 父代理最终总结：");
+                IO.println("  " + ((AssistantMessage) history.getLast()).message());
+
+                IO.println("\n[阶段 B] /mcp 已连接服务器与发现的 MCP 工具：");
+                for (String line : mcpManager.formatSummary().split("\n")) {
+                    IO.println("  " + line);
+                }
+
+                IO.println("\n[阶段 C] /tasks 子代理并发任务历史：");
+                for (String line : taskScheduler.formatHistory(10).split("\n")) {
+                    IO.println("  " + line);
+                }
+
+                IO.println("\n[阶段 D] /plugins 插件、工具与 Hook 状态摘要：");
+                for (String line : pluginManager.formatSummary().split("\n")) {
+                    IO.println("  " + line);
+                }
+
+                IO.println("\n[阶段 E] /usage 汇总统计（已包含子代理 Token Roll-up）：");
+                IO.println("  " + agent.usage().format());
+                IO.println("  " + agent.contextStats().format());
+
+                List<AgentEvent> recordedEvents = eventBus.recentEvents(50);
+                IO.println("\n[阶段 F] /events 生命周期事件时间线（共 " + recordedEvents.size() + " 条，含 subagent_start / subagent_end）：");
+                for (AgentEvent event : recordedEvents) {
+                    IO.println("  " + event.format());
+                }
+
+                IO.println("\n[阶段 G] JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
+                Files.readAllLines(auditFile).forEach(line -> IO.println("    " + line));
             }
-
-            // 2. 创建全新的 Agent 实例并从磁盘恢复会话（共享同一 EventBus 以记录完整事件时间线）
-            var pluginManager2 = new PluginManager(DefaultTools.create(workspace), eventBus, new HookRegistry());
-            pluginManager2.register(new SafetyGuardPlugin());
-            pluginManager2.register(new SecretRedactorPlugin());
-            var agent2 = new Agent(
-                    AgentContext::demoReply, pluginManager2, demoApprover, auditLogger,
-                    compactor, sessionStore, "placeholder", "demo", "offline-mock");
-            boolean loaded = agent2.loadSession("demo-session");
-            IO.println("\n[阶段 C] 全新 Agent 跨实例恢复会话：" + (loaded ? "成功" : "失败")
-                    + "（sessionId=" + agent2.sessionId() + "）");
-            IO.println("  恢复后 " + agent2.contextStats().format());
-
-            // 3. 触发手动上下文压缩
-            CompactionResult compacted = agent2.compact();
-            IO.println("\n[阶段 D] 执行 /compact 上下文压缩：");
-            IO.println(String.format("  结果：compacted=%s | 消息 %d -> %d 条 | 估算 Token ~%d -> ~%d",
-                    compacted.compacted(), compacted.beforeMessages(), compacted.afterMessages(),
-                    compacted.beforeTokens(), compacted.afterTokens()));
-            IO.println("  压缩摘要：" + compacted.summary());
-
-            // 4. 打印 /plugins 摘要与 EventBus 事件时间线
-            IO.println("\n[阶段 E] /plugins 状态摘要：");
-            for (String line : pluginManager.formatSummary().split("\n")) {
-                IO.println("  " + line);
-            }
-
-            List<AgentEvent> recordedEvents = eventBus.recentEvents(50);
-            IO.println("\n[阶段 F] /events 生命周期事件时间线（共 " + recordedEvents.size() + " 条）：");
-            for (AgentEvent event : recordedEvents) {
-                IO.println("  " + event.format());
-            }
-
-            IO.println("\n[阶段 G] 最终观测指标与 JSONL 审计日志：");
-            IO.println("  " + agent2.usage().format());
-            IO.println("  " + agent2.contextStats().format());
-            IO.println("  JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
-            Files.readAllLines(auditFile).forEach(line -> IO.println("    " + line));
-            IO.println("  验证 README.txt 未被修改：" + Files.readString(workspace.root().resolve("README.txt")).replace("\n", " | "));
-            IO.println("  验证 notes.txt 已写入：" + Files.readString(workspace.root().resolve("notes.txt")).trim());
+            IO.println("\n[清理完成] MCP 子进程已安全关闭，临时工作目录即将清理。");
         } finally {
             deleteRecursively(tempDir);
         }
@@ -647,49 +748,82 @@ public class AgentContext {
     private static AssistantMessage demoReply(List<Message> messages, List<AgentTool> tools) {
         // ContextCompactor 摘要请求不传工具
         if (tools.isEmpty()) {
-            return new AssistantMessage(
-                    "已读取 README.txt（密钥已脱敏为 [REDACTED]）；safety-guard 在审批前拦截了 rm -rf /；已获批创建 notes.txt；尝试修改 README.txt 被用户拒绝。",
-                    List.of(), null, Usage.of(95, 42), 14);
+            return new AssistantMessage("stage-6 演示摘要。", List.of(), null, Usage.of(80, 30), 10);
         }
-        long userTurns = messages.stream().filter(m -> m instanceof UserMessage).count();
-        if (userTurns == 1) {
-            long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
-            return switch ((int) toolTurns) {
-                case 0 -> new AssistantMessage("先查看目录并读取 README.txt（只读工具自动执行，输出将由 secret-redactor 脱敏）。", List.of(
-                        new ToolCall("demo-1", "list_files", JsonNodeFactory.instance.objectNode()),
-                        new ToolCall("demo-2", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt"))
-                ), null, Usage.of(120, 35), 18);
-                case 1 -> new AssistantMessage("测试触发高危命令 rm -rf /（将被 safety-guard Hook 直接拦截）。", List.of(
-                        new ToolCall("demo-3", "shell", JsonNodeFactory.instance.objectNode().put("command", "rm -rf /"))
-                ), null, Usage.of(155, 30), 15);
-                case 2 -> new AssistantMessage("接下来写入 notes.txt（需要审批）。", List.of(
-                        new ToolCall("demo-4", "write_file", JsonNodeFactory.instance.objectNode()
-                                .put("path", "notes.txt")
-                                .put("content", "stage-5 demo note\n"))
-                ), null, Usage.of(185, 42), 21);
-                case 3 -> new AssistantMessage("现在尝试修改 README.txt（演示用户拒绝审批）。", List.of(
-                        new ToolCall("demo-5", "edit_file", JsonNodeFactory.instance.objectNode()
-                                .put("path", "README.txt")
-                                .put("old_text", "Hello")
-                                .put("new_text", "Hi"))
-                ), null, Usage.of(220, 38), 19);
-                default -> {
-                    ToolResults last = (ToolResults) messages.getLast();
-                    String deniedReason = last.results().getFirst().content();
-                    yield new AssistantMessage("第一轮完成：read_file 中的密钥已脱敏为 [REDACTED]，rm -rf / 已被 safety-guard 拦截，"
-                            + "notes.txt 已获批写入；由于「" + deniedReason + "」，README.txt 保持原样不变。",
-                            List.of(), null, Usage.of(260, 64), 24);
+
+        boolean isChildSubAgent = tools.stream().noneMatch(t -> "run_parallel_tasks".equals(t.name()));
+        if (isChildSubAgent) {
+            String userPrompt = messages.stream()
+                    .filter(m -> m instanceof UserMessage)
+                    .map(m -> ((UserMessage) m).message())
+                    .findFirst()
+                    .orElse("");
+            long childToolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
+            if (userPrompt.contains("App.java")) {
+                if (childToolTurns == 0) {
+                    return new AssistantMessage("审查 src/App.java。", List.of(
+                            new ToolCall("sub-code-1", "read_file", JsonNodeFactory.instance.objectNode().put("path", "src/App.java"))
+                    ), null, Usage.of(48, 20), 12);
                 }
-            };
+                return new AssistantMessage("代码审查结论：src/App.java 结构清晰，仅输出 stage-6 ready，无安全风险。",
+                        List.of(), null, Usage.of(65, 32), 14);
+            } else {
+                if (childToolTurns == 0) {
+                    return new AssistantMessage("调研 README.txt。", List.of(
+                            new ToolCall("sub-doc-1", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt"))
+                    ), null, Usage.of(45, 18), 11);
+                }
+                return new AssistantMessage("文档调研结论：README.txt 记录了 stage-6-mcp-subagent 演示说明，且其中密钥已由 secret-redactor 脱敏。",
+                        List.of(), null, Usage.of(60, 28), 13);
+            }
         }
-        if (userTurns == 2) {
-            return new AssistantMessage(
-                    "目录内现有 README.txt（密钥未泄露给模型且未改动）与 notes.txt（stage-5 演示笔记），safety-guard 与 secret-redactor 均已生效。",
-                    List.of(), null, Usage.of(210, 48), 16);
-        }
-        return new AssistantMessage(
-                "后续仍需保持 safety-guard/secret-redactor 与审批策略联动，并可通过 .agent/hooks.json 接入团队自定义规则。",
-                List.of(), null, Usage.of(240, 52), 17);
+
+        long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
+        return switch ((int) toolTurns) {
+            case 0 -> new AssistantMessage("先读取 README.txt、调用真实 MCP 工具 mcp__demo__word_count，并验证 safety-guard 拦截。", List.of(
+                    new ToolCall("demo-1", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt")),
+                    new ToolCall("demo-2", "mcp__demo__word_count", JsonNodeFactory.instance.objectNode()
+                            .put("text", "Java 25 MCP stdio client and virtual thread subagent scheduler")),
+                    new ToolCall("demo-3", "shell", JsonNodeFactory.instance.objectNode().put("command", "rm -rf /"))
+            ), null, Usage.of(130, 40), 18);
+            case 1 -> {
+                ArrayNode tasks = JsonNodeFactory.instance.arrayNode();
+                ObjectNode t1 = JsonNodeFactory.instance.objectNode();
+                t1.put("id", "t-docs");
+                t1.put("role", "research");
+                t1.put("task", "读取并总结 README.txt 的要点");
+                tasks.add(t1);
+
+                ObjectNode t2 = JsonNodeFactory.instance.objectNode();
+                t2.put("id", "t-code");
+                t2.put("role", "reviewer");
+                t2.put("task", "审查 src/App.java 的实现质量与安全性");
+                tasks.add(t2);
+
+                ObjectNode parallelInput = JsonNodeFactory.instance.objectNode();
+                parallelInput.set("tasks", tasks);
+                parallelInput.put("max_concurrency", 2);
+
+                yield new AssistantMessage("现在通过 run_parallel_tasks 并发委派 2 个只读子代理（research + reviewer）。", List.of(
+                        new ToolCall("demo-4", "run_parallel_tasks", parallelInput)
+                ), null, Usage.of(190, 55), 22);
+            }
+            default -> {
+                String mcpResult = messages.stream()
+                        .filter(m -> m instanceof ToolResults)
+                        .map(m -> (ToolResults) m)
+                        .flatMap(tr -> tr.results().stream())
+                        .filter(r -> "demo-2".equals(r.toolUseId()))
+                        .map(ToolResult::content)
+                        .findFirst()
+                        .orElse("");
+                yield new AssistantMessage(
+                        "Stage 6 演练完成：1) 真实 stdio MCP 工具 mcp__demo__word_count 返回「" + mcpResult
+                                + "」；2) secret-redactor 已脱敏 README.txt 中的密钥，safety-guard 已在审批前拦截 rm -rf /；"
+                                + "3) run_parallel_tasks 并发完成 t-docs 与 t-code 两项只读子代理任务，且子代理 Token 已自动汇总至父级 /usage。",
+                        List.of(), null, Usage.of(260, 72), 25);
+            }
+        };
     }
 
     private static void deleteRecursively(Path dir) throws IOException {

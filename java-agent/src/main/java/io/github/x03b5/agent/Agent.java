@@ -33,11 +33,14 @@ public class Agent {
     private final SessionStore sessionStore;
     private final String protocol;
     private final String model;
+    private final Message systemMessage;
 
+    private final Object usageLock = new Object();
     private String sessionId;
     private String createdAt;
-    private List<Message> history = List.of(SYSTEM);
+    private List<Message> history;
     private SessionUsage sessionUsage = SessionUsage.ZERO;
+    private SessionUsage externalUsageDelta = SessionUsage.ZERO;
     private int compactions = 0;
 
     public Agent(LlmClient client, List<AgentTool> tools) {
@@ -84,9 +87,25 @@ public class Agent {
             String sessionId,
             String protocol,
             String model) {
+        this(client, pluginManager, approver, auditLogger, compactor, sessionStore, sessionId, protocol, model,
+                null, AgentLoop.MAX_STEPS);
+    }
+
+    public Agent(
+            LlmClient client,
+            PluginManager pluginManager,
+            ToolApprover approver,
+            AuditLogger auditLogger,
+            ContextCompactor compactor,
+            SessionStore sessionStore,
+            String sessionId,
+            String protocol,
+            String model,
+            String systemPrompt,
+            int maxSteps) {
         this.client = Objects.requireNonNull(client, "client 不能为空");
         this.pluginManager = pluginManager == null ? new PluginManager(List.of()) : pluginManager;
-        this.loop = new AgentLoop(client, this.pluginManager, approver, auditLogger);
+        this.loop = new AgentLoop(client, this.pluginManager, approver, auditLogger, maxSteps);
         this.compactor = compactor == null ? new ContextCompactor() : compactor;
         this.sessionStore = sessionStore;
         this.sessionId = (sessionId == null || sessionId.isBlank())
@@ -94,6 +113,10 @@ public class Agent {
                 : SessionStore.validateSessionId(sessionId);
         this.protocol = (protocol == null || protocol.isBlank()) ? "unknown" : protocol;
         this.model = (model == null || model.isBlank()) ? "unknown" : model;
+        this.systemMessage = (systemPrompt == null || systemPrompt.isBlank())
+                ? SYSTEM
+                : new Message.SystemMessage(systemPrompt);
+        this.history = List.of(this.systemMessage);
         this.createdAt = Instant.now().toString();
     }
 
@@ -125,7 +148,10 @@ public class Agent {
         // 整轮成功才提交，避免中断后下一次请求带上孤立的工具调用或半截回答，也不污染磁盘会话文件。
         List<Message> pending = new ArrayList<>(history);
         pending.add(new Message.UserMessage(input));
-        SessionUsage pendingUsage = sessionUsage;
+        SessionUsage pendingUsage;
+        synchronized (usageLock) {
+            pendingUsage = sessionUsage;
+        }
         int pendingCompactions = compactions;
 
         EventBus eventBus = pluginManager.eventBus();
@@ -149,17 +175,23 @@ public class Agent {
 
             SessionUsage updatedUsage = loop.run(pending, onText, pendingUsage, sessionId);
             List<Message> committedHistory = List.copyOf(pending);
-            if (sessionStore != null) {
-                sessionStore.save(buildRecord(committedHistory, updatedUsage, pendingCompactions));
+            SessionUsage committedUsage;
+            synchronized (usageLock) {
+                // 合并本轮期间子代理等外部并发调用上报的 Token 用量，并清空增量，避免重复累计或覆盖丢失。
+                committedUsage = updatedUsage.merge(externalUsageDelta);
+                if (sessionStore != null) {
+                    sessionStore.save(buildRecord(committedHistory, committedUsage, pendingCompactions));
+                }
+                sessionUsage = committedUsage;
+                externalUsageDelta = SessionUsage.ZERO;
             }
             history = committedHistory;
-            sessionUsage = updatedUsage;
             compactions = pendingCompactions;
 
             Map<String, Object> endData = new LinkedHashMap<>();
             endData.put("error", false);
             endData.put("messageCount", committedHistory.size());
-            endData.put("totalTokens", updatedUsage.totalTokens());
+            endData.put("totalTokens", committedUsage.totalTokens());
             endData.put("compactions", pendingCompactions);
             eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
             return history;
@@ -178,15 +210,19 @@ public class Agent {
             return outcome.result();
         }
         List<Message> nextHistory = List.copyOf(outcome.messages());
-        SessionUsage nextUsage = outcome.summaryUsage() != null
-                ? sessionUsage.record(outcome.summaryUsage(), outcome.summaryDurationMs())
-                : sessionUsage;
         int nextCompactions = compactions + 1;
-        if (sessionStore != null) {
-            sessionStore.save(buildRecord(nextHistory, nextUsage, nextCompactions));
+        synchronized (usageLock) {
+            SessionUsage baseUsage = sessionUsage.merge(externalUsageDelta);
+            SessionUsage nextUsage = outcome.summaryUsage() != null
+                    ? baseUsage.record(outcome.summaryUsage(), outcome.summaryDurationMs())
+                    : baseUsage;
+            if (sessionStore != null) {
+                sessionStore.save(buildRecord(nextHistory, nextUsage, nextCompactions));
+            }
+            sessionUsage = nextUsage;
+            externalUsageDelta = SessionUsage.ZERO;
         }
         history = nextHistory;
-        sessionUsage = nextUsage;
         compactions = nextCompactions;
         emitCompaction(pluginManager.eventBus(), "manual", outcome.result());
         return outcome.result();
@@ -217,19 +253,49 @@ public class Agent {
         this.createdAt = (record.createdAt() == null || record.createdAt().isBlank())
                 ? Instant.now().toString()
                 : record.createdAt();
-        this.history = record.messages().isEmpty() ? List.of(SYSTEM) : List.copyOf(record.messages());
-        this.sessionUsage = record.usage() == null ? SessionUsage.ZERO : record.usage();
+        this.history = record.messages().isEmpty() ? List.of(systemMessage) : List.copyOf(record.messages());
+        synchronized (usageLock) {
+            this.sessionUsage = record.usage() == null ? SessionUsage.ZERO : record.usage();
+            this.externalUsageDelta = SessionUsage.ZERO;
+        }
         this.compactions = Math.max(0, record.compactions());
         // 切换或恢复会话时清空本会话工具授权，避免跨会话沿用高风险工具放行权限。
         loop.clearSessionApprovals();
     }
 
+    /**
+     * 线程安全地汇总来自外部（如子代理 {@code SubAgentRunner}）的 Token 与耗时统计，
+     * 使其纳入当前父 Agent 的 {@code /usage} 与持久化会话统计。
+     */
+    public void recordExternalUsage(Usage usage, long durationMs) {
+        if (usage == null && durationMs <= 0) {
+            return;
+        }
+        synchronized (usageLock) {
+            externalUsageDelta = externalUsageDelta.record(usage, durationMs);
+        }
+    }
+
+    /**
+     * 线程安全地汇总外部完整 {@link SessionUsage}（保留子代理实际请求次数、Token 与耗时）。
+     */
+    public void recordExternalUsage(SessionUsage childUsage) {
+        if (childUsage == null || childUsage.equals(SessionUsage.ZERO)) {
+            return;
+        }
+        synchronized (usageLock) {
+            externalUsageDelta = externalUsageDelta.merge(childUsage);
+        }
+    }
+
     public SessionRecord toSessionRecord() {
-        return buildRecord(history, sessionUsage, compactions);
+        return buildRecord(history, usage(), compactions);
     }
 
     public SessionUsage usage() {
-        return sessionUsage;
+        synchronized (usageLock) {
+            return sessionUsage.merge(externalUsageDelta);
+        }
     }
 
     public ContextStats contextStats() {
@@ -249,8 +315,11 @@ public class Agent {
     }
 
     public void reset() {
-        history = List.of(SYSTEM);
-        sessionUsage = SessionUsage.ZERO;
+        history = List.of(systemMessage);
+        synchronized (usageLock) {
+            sessionUsage = SessionUsage.ZERO;
+            externalUsageDelta = SessionUsage.ZERO;
+        }
         compactions = 0;
         createdAt = Instant.now().toString();
         loop.clearSessionApprovals();

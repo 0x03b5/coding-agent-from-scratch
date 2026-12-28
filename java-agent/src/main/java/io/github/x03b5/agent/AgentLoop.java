@@ -27,6 +27,7 @@ public class AgentLoop {
     private final PluginManager pluginManager;
     private final ToolApprover approver;
     private final AuditLogger auditLogger;
+    private final int maxSteps;
     private final Set<String> sessionApproved = new HashSet<>();
 
     public AgentLoop(LlmClient client, List<AgentTool> tools) {
@@ -56,10 +57,23 @@ public class AgentLoop {
             PluginManager pluginManager,
             ToolApprover approver,
             AuditLogger auditLogger) {
+        this(client, pluginManager, approver, auditLogger, MAX_STEPS);
+    }
+
+    public AgentLoop(
+            LlmClient client,
+            PluginManager pluginManager,
+            ToolApprover approver,
+            AuditLogger auditLogger,
+            int maxSteps) {
         this.client = Objects.requireNonNull(client, "client 不能为空");
         this.pluginManager = pluginManager == null ? new PluginManager(List.of()) : pluginManager;
         this.approver = approver == null ? ToolApprover.DENY_ALL : approver;
         this.auditLogger = auditLogger == null ? AuditLogger.NOOP : auditLogger;
+        if (maxSteps < 1) {
+            throw new IllegalArgumentException("maxSteps 必须大于等于 1");
+        }
+        this.maxSteps = maxSteps;
     }
 
     public void run(List<Message> messages) throws IOException, InterruptedException {
@@ -81,7 +95,7 @@ public class AgentLoop {
         String safeSessionId = sessionId == null ? "" : sessionId;
         EventBus eventBus = pluginManager.eventBus();
 
-        for (int step = 1; step <= MAX_STEPS; step++) {
+        for (int step = 1; step <= maxSteps; step++) {
             // 1. 每步动态读取最新工具清单（自动涵盖插件注册的工具），保留模型原始决策。
             List<AgentTool> currentTools = pluginManager.tools();
             var snapshot = List.copyOf(messages);
@@ -112,8 +126,8 @@ public class AgentLoop {
             if (reply.toolCalls().isEmpty()) {
                 return usage;
             }
-            if (step == MAX_STEPS) {
-                throw new IllegalStateException("达到模型调用上限 " + MAX_STEPS + "，停止执行");
+            if (step == maxSteps) {
+                throw new IllegalStateException("达到模型调用上限 " + maxSteps + "，停止执行");
             }
 
             // 3. 按调用顺序经过 BeforeHook → 审批 → 工具执行 → AfterHook 并记录审计与事件。

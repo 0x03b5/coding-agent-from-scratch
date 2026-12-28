@@ -24,6 +24,8 @@ public record AgentEvent(
     public static final String TOOL_AFTER = "tool_after";
     public static final String COMPACTION = "compaction";
     public static final String TURN_END = "turn_end";
+    public static final String SUBAGENT_START = "subagent_start";
+    public static final String SUBAGENT_END = "subagent_end";
 
     public AgentEvent {
         if (type == null || type.isBlank()) {

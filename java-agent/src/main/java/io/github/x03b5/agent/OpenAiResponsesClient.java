@@ -159,7 +159,10 @@ public final class OpenAiResponsesClient implements LlmClient {
     }
 
     private static FunctionTool.Parameters toParameters(AgentTool tool) {
-        JsonNode schema = SdkSupport.JSON.valueToTree(tool.inputSchema());
+        JsonNode schema = tool.rawInputSchema();
+        if (schema == null || !schema.isObject()) {
+            schema = io.github.x03b5.agent.dto.ToolSchema.emptyObjectNode();
+        }
         var builder = FunctionTool.Parameters.builder();
         for (var entry : schema.properties()) {
             builder.putAdditionalProperty(entry.getKey(), JsonValue.fromJsonNode(entry.getValue()));
