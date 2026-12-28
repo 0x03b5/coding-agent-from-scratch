@@ -1,12 +1,12 @@
-# Go Coding Agent（`stage-6-mcp-subagent` 第六阶段：MCP、SubAgent 与任务调度）
+# Go Coding Agent（`stage-7-acp-server` 第七阶段：标准 ACP v1 Server，接入外部 Coding Agent 客户端）
 
-> **当前分支：`stage-6-mcp-subagent`（第六阶段：MCP `stdio` JSON-RPC 2.0 客户端、隔离 SubAgent 委派与有界并发任务调度）**
+> **当前分支：`stage-7-acp-server`（第七阶段：标准 ACP v1 `stdio` JSON-RPC 2.0 Server、双向权限审批、会话管理与历史重放、实时取消与全阶段能力整合）**
 >
-> **与上一阶段（`stage-5-events-hooks`）的区别与强化点**：
-> - **零外部依赖 MCP `stdio` JSON-RPC 2.0 客户端（`mcp.go`）**：新增 `McpServerConfig`、`McpClient` 与 `McpManager`。支持自动探测 `<workspaceRoot>/.agent/mcp.json` 或通过 `--mcp-config <file>` 显式加载配置，拉起本地 MCP 子进程完成标准 `initialize`（`2024-11-05`）→ `notifications/initialized` → `tools/list` → `tools/call` 闭环，按整数 `id` 精确关联响应、干净忽略 stderr 与通知消息、支持单次调用超时与进程组优雅回收。所有发现的远端工具自动以 `mcp__<serverName>__<toolName>` 注册为 `PluginManager` 自定义工具（`readOnlyHint=true` → `RiskReadOnly`，否则 `RiskExec`），天然复用 `before_tool` / `after_tool` Hooks、`Approver`、`SecretRedactorPlugin`、`EventBus`、`AuditLogger` 与三种官方 SDK 协议。
-> - **隔离 SubAgent 委派与递归深度防护（`subagent.go` & `agent.go` & `client.go`）**：新增 `SubAgentRunner`、`SubAgentTask`、`SubAgentResult`、`TaskRecord` 及 `SubAgentPlugin`（`subagent-orchestrator`）。子智能体拥有独立空白历史（不污染父历史也不覆盖父会话文件）、角色专用系统提示词（`research` / `reviewer` / `implementer`）与有界步数上限（默认 `6`、上限 `8`）；默认仅开放 3 个只读工具（`runtime_version`、`list_files`、`read_file`），开启 `allow_write=true` 时开放全部 6 个工作区工具并复用父 `Approver`（fail-closed）；严格执行**递归深度防护**——子 Agent 绝不注入 `delegate_task` 或 `run_parallel_tasks`。共享 `EventBus` 与 `HookRegistry`，新增 `subagent_start` / `subagent_end` 生命周期事件，并将子 Agent 的 Token 用量以并发安全的方式汇总回父 `Agent.Usage()`。
-> - **有界并发任务调度器（`subagent.go`）**：新增 `TaskScheduler`（默认并发 `3`、上限 `5`，支持 `--max-concurrency <n>`），基于 `sync.WaitGroup` + 有界信号量通道（`make(chan struct{}, limit)`）调度 `run_parallel_tasks`，保证输出严格保持输入顺序、单个子任务失败/panic 绝不影响兄弟任务，并记录最近执行历史供 `/tasks` 查看。
-> - **增强 CLI、REPL、内置 Demo MCP 服务端与离线演示（`main.go`）**：新增 `--mcp-config <file>`、`--max-concurrency <n>` 与 REPL 命令 `/mcp`、`/tasks`；内置极简纯 Go `--mcp-demo-server`（提供只读 `word_count` 工具），升级零密钥离线演示，真实跑通跨进程 MCP stdio 握手/调用、密钥脱敏、并发调度 2 个只读 SubAgent、Token 汇总与全量事件时间线。
+> **与上一阶段（`stage-6-mcp-subagent`）的区别与强化点**：
+> - **可取消的 `Agent` 执行循环（`agent.go` & `client.go`）**：新增 `ErrTurnCancelled`、`ErrMaxStepsReached`、`Agent.SendWithContext(ctx, question, emit)` 与 `Client.CompleteWithContext(ctx, history, emit)`（原有 `Send` / `Complete` 通过 `context.Background()` 保持 100% 兼容）。在每个模型步前、模型返回后、工具审批与工具执行前后均检查 `ctx.Err()`，收到取消信号立即中止并丢弃未提交的 `pending` 历史，绝不污染内存或磁盘上的 `SessionStore` 快照。同时在 `ApprovalRequest` 透传 `CallID`、在 `tool_before` / `tool_after` 事件中透传 `args` 与 `output_preview`，为 ACP 工具流事件提供完整载荷。
+> - **零新增依赖的标准 ACP v1 `stdio` JSON-RPC 2.0 服务端（`acp.go`）**：新增 `AcpServer`（面向 `io.Reader` / `io.Writer`，实机 `--acp` 复用 `os.Stdin`/`os.Stdout`，测试与离线演示复用 `io.Pipe()`）。采用单读循环（16MB `bufio.Scanner` 缓冲）+ `writeMu` 串行化单行 JSON 写入 + `sync.WaitGroup` 管理的独立 `session/prompt` goroutine，使主读循环永不阻塞，能够并发接收客户端的 `session/request_permission` 回复与 `session/cancel` 取消通知；全部诊断日志严格输出至 `os.Stderr`。
+> - **完整 ACP v1 协议与双向权限审批（`acp.go` & `session.go`）**：完整支持 `initialize`（`protocolVersion: 1`、`agentCapabilities`）、`session/new`（支持 `cwd` 校验与动态 `mcpServers`）、`session/list`（融合 `SessionStore` 与活跃会话并扩展 `cwd`/`title`）、`session/load`（恢复持久化会话并重放 `user_message_chunk` / `agent_message_chunk` 历史）、`session/prompt`（支持 `text` / `resource` 嵌入上下文及纯字符串防御兼容，实时推送 `agent_message_chunk`、`tool_call`、`tool_call_update`）、`session/cancel`（通知/请求双模式立即中断在途权限等待或模型流）与 `session/close`（回收会话级 `McpManager`）。非只读工具通过 `Approver` 桥接为 Agent → Client 双向 `session/request_permission` 请求，严格遵循 **fail-closed** 原则（仅 `outcome="selected"` 且 `optionId` 为 `allow_once` / `allow_always` 时放行，其余一律拒绝）。
+> - **CLI `--acp` 模式与 Stage 7 离线回环演示（`main.go`）**：新增 `--acp` 启动参数（完整继承 `--local`、`--base-url`、`--model`、`--workspace`、`--session-dir`、`--hooks`、`--mcp-config`、`--max-concurrency`、`--trace-events`、`--auto-approve`、`--audit-log` 等全部能力），并在无参 `go run .` 离线演示中保留 Stage 6 演示闭环的同时新增基于 `io.Pipe()` 的 Stage 7 ACP 全链路回环演示。
 >
 > **完整演进路线**：
 > 1. `stage-1-basic-loop`：Stage 1 · Mini Agent 起步（单轮单协议 Agent Loop 与只读工具）。
@@ -14,120 +14,147 @@
 > 3. `stage-3-tools-approval`：6 个文件/Shell 工具、工作目录沙箱与 fail-closed 权限审批。
 > 4. `stage-4-session-context`：官方 OpenAI & Anthropic SDK、用量与审计日志、Session 原子持久化/恢复、轮次边界安全的两级上下文压缩与 Token 预算监控。
 > 5. `stage-5-events-hooks`：生命周期事件总线、插件机制（含自定义工具下发三协议）、Pre/Post Hook 管道、默认安全/脱敏插件与外部声明式 `.agent/hooks.json`。
-> 6. `stage-6-mcp-subagent`（当前分支）：MCP `stdio` JSON-RPC 2.0 客户端、隔离 SubAgent 委派、有界并发 `TaskScheduler` 与 `/mcp`、`/tasks` 观测命令。
+> 6. `stage-6-mcp-subagent`：MCP `stdio` JSON-RPC 2.0 客户端、隔离 SubAgent 委派、有界并发 `TaskScheduler` 与 `/mcp`、`/tasks` 观测命令。
+> 7. `stage-7-acp-server`（当前分支）：标准 ACP v1 `stdio` JSON-RPC 2.0 Server、双向权限审批、会话重放与即时取消，直接对接 T3 Code / Zed 等外部 Coding Agent 客户端。
 
 以下命令均在 `go-agent/` 目录运行。
 
 ## 快速开始
 
 ```sh
-# 离线演示（无需 API Key）：真实拉起内置 MCP stdio 服务端 -> 调用 mcp__demo__word_count -> 密钥脱敏 -> 并发调度 2 个只读 SubAgent -> /mcp /tasks /plugins /usage /events
+# 离线演示（无需 API Key）：依次运行 Stage 6（MCP + 脱敏 + SubAgent 并发调度）与 Stage 7（ACP v1 io.Pipe() 回环演示）
 go run .
 
-# 本机默认预设（Splash）多轮对话（自动探测 .agent/mcp.json，内置 subagent-orchestrator）
-go run . --local chat
-go run . --local responses
-go run . --local anthropic
+# 作为标准 ACP v1 Server 启动（对接本机 Splash 默认模型，stdout 仅输出 JSON-RPC 2.0 帧，诊断日志走 stderr）
+go run . --acp --local chat
 
-# 显式指定 MCP 配置与 SubAgent 并发上限，并开启事件追踪
-go run . --local chat --mcp-config .agent/mcp.json --max-concurrency 4 --trace-events
+# 编译独立二进制供外部 ACP 客户端（T3 Code / Zed 等）直接拉起
+go build -o go-agent .
+./go-agent --acp --local chat --workspace /path/to/project --trace-events
 
-# 生产常用参数组合：沙箱目录 + MCP 配置 + 持久化会话 + 事件追踪 + JSONL 审计日志
-go run . --local chat --workspace /tmp/demo-project --mcp-config /tmp/mcp.json --session sprint-1 --trace-events --audit-log /tmp/agent-audit.jsonl --interactive
+# 传统终端交互模式（完整保留 Stage 3~6 全部体验）
+go run . --local chat --interactive
 ```
 
-### CLI 参数（Stage 6 新增与常用）
+## ACP v1 协议支持一览
 
-| 参数 | 说明 | 默认值 |
+### Client → Agent 方法
+
+| JSON-RPC Method | 类型 | 参数要点 | 响应 / 行为 |
+| --- | --- | --- | --- |
+| `initialize` | Request | `{ protocolVersion?, clientCapabilities?, clientInfo? }` | 协商 `protocolVersion: 1`，返回 `agentInfo`（`go-agent` `0.7.0`）、`agentCapabilities`（`loadSession: true`、`embeddedContext: true`、`sessionCapabilities.list: {}`）与 `authMethods: []` |
+| `session/new` | Request | `{ cwd?, mcpServers? }` | 校验工作目录（省略时回退默认 workspace），装配插件/Hooks/MCP/SubAgent 并保存初始 `SessionRecord`，返回 `{ sessionId }` |
+| `session/list` | Request | `{ cwd? }` | 合并 `SessionStore.List()` 与当前活跃会话元数据，按更新时间倒序返回 `{ sessions: [{ sessionId, cwd, title, updatedAt }] }` |
+| `session/load` | Request | `{ sessionId, cwd?, mcpServers? }` | 从磁盘恢复 `SessionRecord`（自动重置审批授权缓存），先通过 `session/update` 重放历史 `user_message_chunk` / `agent_message_chunk`，再返回 `{ sessionId }` |
+| `session/prompt` | Request | `{ sessionId, prompt: [{ type: "text"\|"resource", ... }] }` | 在独立 goroutine 运行，流式推送 `session/update`，必要时发起 `session/request_permission`，返回 `{ stopReason: "end_turn" \| "cancelled" \| "max_turn_requests" }` |
+| `session/cancel` | Notification / Request | `{ sessionId }` | 立即触发活跃轮次的 `turnCancel()`，瞬时唤醒权限等待并回滚未提交历史，使 `session/prompt` 返回 `{ stopReason: "cancelled" }` |
+| `session/close` | Request | `{ sessionId }` | 取消该会话活跃轮次、从活跃表移除并优雅关闭会话级 `McpManager`，返回 `{}` |
+
+### Agent → Client 通知与双向请求
+
+| JSON-RPC Method | 方向与类型 | 载荷要点 |
 | --- | --- | --- |
-| `--mcp-config <file>` | 显式加载 MCP JSON 配置文件（省略时自动探测 `<workspaceRoot>/.agent/mcp.json`） | 自动探测 `.agent/mcp.json` |
-| `--max-concurrency <n>` | `TaskScheduler` 默认最大并发 SubAgent 数量（范围 `1~5`） | `3` |
-| `--hooks <file>` | 显式加载外部 Shell Hook JSON 配置文件（省略时自动探测 `<workspaceRoot>/.agent/hooks.json`） | 自动探测 `.agent/hooks.json` |
-| `--trace-events` | 启用 `console-tracer` 插件，将 `[event] ...` 实时输出到 `stderr` | 关闭 |
-| `--no-default-plugins` | 禁用默认内置的 `safety-guard` 与 `secret-redactor` 插件 | 关闭（默认启用） |
-| `--session <id>` | 指定会话 ID（如该 ID 已存在则自动加载继续；否则创建新会话） | 自动生成 |
-| `--session-dir <dir>` | 指定会话 JSON 存储目录 | `<workspaceRoot>/.agent/sessions` |
-| `--resume` | 恢复最近更新的会话（与 `--session <id>` 联用时强制恢复指定会话） | 关闭 |
-| `--max-context-tokens <n>` | 上下文窗口 Token 预算上限（达 `75%` 时自动触发压缩） | `32000` |
+| `session/update` | Agent → Client 通知 | `agent_message_chunk`（流式文本增量）、`user_message_chunk`（`session/load` 重放）、`tool_call`（`tool_before`：`toolCallId`, `title`, `name`, `kind`, `status: "pending"`, `rawInput`）、`tool_call_update`（`tool_after`：`status: "completed"\|"failed"`, `content`） |
+| `session/request_permission` | Agent → Client 请求 | 携带 `sessionId`、`toolCall` 与 3 个选项（`allow_once` / `allow_always` / `reject_once`）；仅当客户端回复 `outcome: { outcome: "selected", optionId: "allow_once" \| "allow_always" }` 时放行，其余情况一律 **fail-closed 拒绝** |
 
-### REPL 交互命令
+### 双向 `stdio` JSON-RPC 2.0 交互流程
 
-| 命令 | 说明 |
-| --- | --- |
-| `/mcp` | 查看已连接的 MCP Server 状态与动态发现的 `mcp__<server>__<tool>` 工具及风险等级 |
-| `/tasks` | 查看最近执行的 SubAgent / 并行调度任务历史（ID、角色、权限、状态、Token、耗时） |
-| `/plugins` | 查看已加载插件、自定义工具以及当前 `before_tool` / `after_tool` Hook 数量 |
-| `/events` | 查看事件总线环形缓存中最近记录的生命周期事件时间线（含 `subagent_start` / `subagent_end`） |
-| `/usage` | 查看当前会话 ID、请求数、Token 用量（含汇总的 SubAgent 用量）、累计耗时与上下文预算 |
-| `/compact` | 手动触发上下文压缩，输出压缩前后的消息条数与估算 Token 变化 |
-| `/save` | 立即将当前会话原子保存到磁盘并输出文件路径 |
-| `/sessions` | 按更新时间倒序展示所有已保存会话 |
-| `/load <id>` | 切换加载另一个已保存会话（自动清空本会话工具审批缓存） |
-| `/reset` | 清空上下文历史、审批授权、用量统计与压缩计数 |
-| `/exit` | 退出多轮对话（并优雅关闭所有已连接的 MCP 子进程） |
+```text
+External ACP Client (T3 Code / Zed / CLI)             go-agent --acp (AcpServer)
+=========================================             ==========================
+  --- initialize (id=1) ----------------------------> 协商 protocolVersion=1 & capabilities
+  <-- result { protocolVersion: 1, ... } ------------
 
-## MCP 配置（`.agent/mcp.json`）
+  --- session/new { cwd, mcpServers } (id=2) -------> 装配 Agent + Plugins + MCP + SubAgent
+  <-- result { sessionId } --------------------------
 
-在工作目录创建 `.agent/mcp.json`（或通过 `--mcp-config <file>` 指定路径），遵循业界通用的 `mcpServers` JSON 结构：
+  --- session/prompt { sessionId, prompt } (id=3) --> 启动独立 goroutine 执行 SendWithContext
+  <-- session/update (tool_call: pending) -----------   (主读循环保持畅通!)
+  <-- session/request_permission (id=1) -------------   高风险工具触发双向权限请求
+  --- result { outcome: selected, allow_once } ----->   主读循环投递至 pendingResponses[1]
+  <-- session/update (tool_call_update: completed) --   工具执行完毕 + Hook 脱敏 + 审计日志
+  <-- session/update (agent_message_chunk) ----------   模型流式文本增量
+  <-- result { stopReason: "end_turn" } -------------   保存 SessionRecord 并返回结束原因
+
+  --- session/cancel { sessionId } (notification) --> 任意时刻取消 -> turnCancel() -> stopReason="cancelled"
+  --- session/close { sessionId } (id=4) -----------> 关闭会话级 MCP 子进程并释放资源
+```
+
+## 接入外部 Coding Agent 客户端示例
+
+先在 `go-agent/` 目录构建可执行文件（避免外部客户端重复触发 `go run` 编译延迟）：
+
+```sh
+go build -o /usr/local/bin/go-coding-agent .
+```
+
+### 1. Zed Editor（`~/.config/zed/settings.json`）
 
 ```json
 {
-  "mcpServers": {
-    "demo": {
-      "command": "go",
-      "args": ["run", ".", "--mcp-demo-server"],
+  "agent_servers": {
+    "Go Coding Agent": {
+      "command": "/usr/local/bin/go-coding-agent",
+      "args": ["--acp", "--local", "chat", "--trace-events"],
       "env": {
-        "DEMO_MODE": "1"
-      },
-      "timeout_seconds": 15
+        "LOCAL_BASE_URL": "http://127.0.0.1:18354/v1",
+        "LOCAL_MODEL": "local/qwen4"
+      }
     }
   }
 }
 ```
 
-工作机制：
-1. 启动时 `McpManager` 通过 `stdio` 启动每个配置的 MCP 子进程，发送 `initialize`（`2024-11-05`）与 `notifications/initialized` 完成握手；
-2. 调用 `tools/list` 发现远端工具并按 **`mcp__<serverName>__<toolName>`** 命名注册进 `PluginManager`；
-3. 风险映射：`annotations.readOnlyHint == true` 映射为 `RiskReadOnly`（自动放行，但仍经过 Hook/脱敏/审计/事件总线）；其余统一映射为 `RiskExec`（必须通过 `Approver` 审批）；
-4. 退出时自动通过 `McpManager.Close()` 关闭 stdin 并在宽限期后回收进程组，避免残留僵尸进程。
+### 2. T3 Code / 通用 ACP 客户端命令配置
 
-## SubAgent 委派与并发调度架构
+```json
+{
+  "name": "go-agent",
+  "command": "/usr/local/bin/go-coding-agent",
+  "args": [
+    "--acp",
+    "--local",
+    "chat",
+    "--base-url", "http://127.0.0.1:18354/v1",
+    "--model", "local/qwen4",
+    "--audit-log", "/tmp/go-agent-acp-audit.jsonl"
+  ]
+}
+```
 
-主 Agent 通过内置 `subagent-orchestrator` 插件获得两个编排工具：
-- **`delegate_task`**：委派单个子任务给隔离的 SubAgent（可选 `role`: `research` / `reviewer` / `implementer`，`allow_write`: 默认 `false`，`max_steps`: 默认 `6` / 上限 `8`）。
-- **`run_parallel_tasks`**：按有界并发度（默认 `3`、上限 `5`）批量扇出多个子任务，按输入顺序汇总 JSON 结果。
+> 使用云端 OpenAI / Anthropic 模型时，去掉 `--local chat`，通过 `OPENAI_API_KEY` + `OPENAI_MODEL` 或 `ANTHROPIC_API_KEY` + `ANTHROPIC_MODEL` 启动即可；如需全自动演示免弹窗，可附加 `--auto-approve`（安全护栏插件 `safety-guard` 仍会拦截破坏性 Shell 命令与敏感文件写入）。
 
-核心安全与隔离约束：
-- **上下文隔离**：每个子 Agent 拥有独立空 `history`，不污染父 Agent 对话历史，也不写入父 `SessionStore`。
-- **最小权限默认只读**：`allow_write=false` 时子 Agent 仅允许 `runtime_version`、`list_files`、`read_file`；`allow_write=true` 时才开放 6 个工作区工具，并复用父 `Approver`（未配置则 fail-closed 拒绝）。
-- **递归深度防护**：子 Agent 绝不注入 `delegate_task` / `run_parallel_tasks`，从工具下发与运行时 `AllowedTools` 两层双重阻断无限嵌套委派。
-- **并发与故障隔离**：`TaskScheduler` 使用 `sync.WaitGroup` + `sem := make(chan struct{}, limit)` 严格限制同时运行峰值；单任务失败或 panic 不会取消兄弟任务；父 `Agent.Usage()`、`EventBus`、`HookRegistry`、`AuditLogger` 均已实现并发安全保护。
-
-## 外部声明式 Shell Hooks（`.agent/hooks.json`）
-
-完整保留 Stage 5 外部 Shell Hook 机制：工作目录存在 `.agent/hooks.json`（或通过 `--hooks <file>` 指定）时自动加载，同时对内置工具、MCP 工具与 SubAgent 内部工具调用统一生效。
-
-## Splash 说明与本地模型切换
-
-**Splash** 默认监听 `http://127.0.0.1:18354/v1`，同时兼容 OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages 三种协议。`--local` 模式默认对接 Splash（模型 `local/qwen4`，占位密钥 `"local"`，严格隔离云端 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`）。
-
-配置优先级：**CLI 参数（`--base-url`、`--model`） > 环境变量（`LOCAL_BASE_URL`、`LOCAL_MODEL`、`LOCAL_API_KEY`） > 默认值（Splash）**。
+### 3. CLI 管道快速冒烟验证
 
 ```sh
-# Ollama
-go run . --local chat --base-url http://127.0.0.1:11434/v1 --model qwen2.5-coder:7b "列出当前目录文件"
-
-# LM Studio / vLLM
-LOCAL_BASE_URL=http://127.0.0.1:1234/v1 LOCAL_MODEL=qwen2.5-coder-7b-instruct go run . --local chat
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"session/list","params":{}}' \
+  | go run . --acp --local chat
 ```
+
+### CLI 参数一览（Stage 7 新增与继承）
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--acp` | 启动标准 ACP v1 `stdio` JSON-RPC 2.0 服务端（所有日志走 `stderr`，`stdout` 专用于 JSON-RPC 帧） | 关闭 |
+| `--local [chat\|responses\|anthropic]` | 使用本地兼容模型端点（默认对接 Splash `127.0.0.1:18354/v1`） | 关闭 |
+| `--base-url <url>` / `--model <model>` | 覆盖模型服务地址与模型名 | 见环境变量/Splash 默认值 |
+| `--workspace <dir>` | 默认工作目录沙箱（ACP 模式中可被 `session/new` 的 `cwd` 按会话覆盖） | `.` |
+| `--mcp-config <file>` | 显式加载 MCP JSON 配置（省略时自动探测 `<cwd>/.agent/mcp.json`） | 自动探测 `.agent/mcp.json` |
+| `--hooks <file>` | 显式加载外部 Shell Hook 配置（省略时自动探测 `<cwd>/.agent/hooks.json`） | 自动探测 `.agent/hooks.json` |
+| `--max-concurrency <n>` | `TaskScheduler` 默认最大并发 SubAgent 数（`1~5`） | `3` |
+| `--auto-approve` | 自动放行非只读工具审批（跳过 ACP `session/request_permission` 弹窗，但保留 `safety-guard` 护栏） | 关闭 |
+| `--trace-events` | 启用 `console-tracer` 插件，将事件轨迹实时输出到 `stderr` | 关闭 |
+| `--audit-log <file>` | 以 JSONL 格式记录每次工具调用审计日志 | 关闭 |
 
 ## 从 Java 对照阅读
 
-`main.go` → `mcp.go` → `subagent.go` → `events.go` → `hooks.go` → `plugins.go` → `agent.go` → `session.go` → `context.go` → `tools.go` → `client.go`
+`main.go` → `acp.go` → `agent.go` → `session.go` → `mcp.go` → `subagent.go` → `events.go` → `hooks.go` → `plugins.go` → `context.go` → `tools.go` → `client.go`
 
-- **MCP `stdio` 客户端（`mcp.go`）**：`McpClient` 对应 Java 中的 `ProcessBuilder` + 后台读取线程 + `ConcurrentHashMap<Long, CompletableFuture<JsonNode>>` 响应关联模型；Go 里用 `sync.Mutex` + `map[int64]chan jsonRPCResponse` + `select` 超时清晰表达。
-- **SubAgent 与并发调度（`subagent.go`）**：`SubAgentRunner` 为每次委派构造干净的 `Agent` 实例；`TaskScheduler.RunParallel` 用 `sync.WaitGroup` + 缓冲 channel `sem := make(chan struct{}, limit)` 实现等价于 Java `ExecutorService` + `Semaphore` 的有界并发控制。
-- **并发安全观测与汇总（`agent.go` / `events.go` / `hooks.go` / `plugins.go`）**：使用 `sync.Mutex` / `sync.RWMutex` 保护父 Agent `SessionUsage`、事件总线缓存、Hook 注册表与插件工具索引，在 `go test -race` 下零数据竞争。
+- **ACP 并发模型（`acp.go`）**：对应 Java 中主线程读 `stdin` + `ExecutorService` 执行 `session/prompt` + `ConcurrentHashMap<Long, CompletableFuture<JsonNode>>` 关联双向 `session/request_permission` 响应；Go 中直接用 `bufio.Scanner` 主循环 + `go func()`（`sync.WaitGroup` 追踪）+ `map[string]chan acpPendingResponse` + `select { case resp := <-ch: ... case <-ctx.Done(): ... }` 实现。
+- **取消与事务回滚（`agent.go`）**：`context.Context` 对应 Java 的 `AtomicBoolean cancelled` / `Thread.interrupt()` 协作取消信号；`pending := slices.Clone(a.history)` 保证取消时直接丢弃未提交消息，磁盘 `SessionStore` 完好无损。
+- **零新增外部依赖**：整个 `go-agent` 仍只依赖官方 `openai-go` 与 `anthropic-sdk-go`，ACP、MCP、SubAgent、EventBus、Hooks、SessionStore 与沙箱工具全部由 Go 标准库纯手写实现。
 
 ## 测试
 
@@ -135,7 +162,8 @@ LOCAL_BASE_URL=http://127.0.0.1:1234/v1 LOCAL_MODEL=qwen2.5-coder-7b-instruct go
 gofmt -l .
 go vet ./...
 go test -race -v -count=1 ./...
+go run .
 SPLASH_TEST=1 go test -v -count=1 ./...
 ```
 
-前三条无需真实 API Key，开启 Go 竞态检测器（`-race`）完整覆盖 Stage 1~6 全部单元测试（真实跨进程 MCP `stdio` 握手/发现/调用/脱敏/审批/超时/三协议下发/关闭、SubAgent 隔离/只读边界/递归防护/Token 汇总/事件发布、`TaskScheduler` 有界并发峰值/顺序保持/失败隔离、Stage 5 事件与 Hook、Stage 4 会话与压缩、Stage 3 工具沙箱与审批）。
+前四条无需真实 API Key，开启 Go 竞态检测器（`-race`）完整覆盖 Stage 1~7 全部单元测试（ACP 握手、流式推送、工具更新、双向权限审批 `allow_once` / `allow_always` / fail-closed 拒绝、跨 `AcpServer` 实例 `session/list` + `session/load` 历史重放与续聊、`session/cancel` 即时打断权限等待与事务回滚、`session/close`、JSON-RPC 标准错误码、MCP、SubAgent、Events/Hooks、Session/Context 与沙箱工具）。

@@ -12,11 +12,12 @@ import (
 	"time"
 )
 
-// runDemo 在临时目录中运行离线演示（无需 API Key），展示第六阶段完整闭环：
+// runDemo 在临时目录中运行离线演示（无需 API Key），展示第六阶段与第七阶段完整闭环：
 // 1. 拉起内置纯 Go MCP stdio 服务端，完成真实 JSON-RPC 2.0 initialize -> tools/list -> mcp__demo__word_count 调用；
 // 2. 结合默认插件（SafetyGuardPlugin + SecretRedactorPlugin），验证 read_file 密钥自动脱敏；
 // 3. 通过 run_parallel_tasks 有界并发调度 2 个隔离的只读 SubAgent，汇总 Token 用量并发布 subagent_start/subagent_end 事件；
-// 4. 展示 /mcp、/tasks、/plugins、/usage 与事件总线时间线，并优雅关闭 MCP 子进程。
+// 4. 展示 /mcp、/tasks、/plugins、/usage 与事件总线时间线，并优雅关闭 MCP 子进程；
+// 5. 启动 Stage 7 ACP v1 回环演示（io.Pipe()），跑通 initialize -> session/new -> session/prompt（流式+双向权限审批）-> session/list -> session/load -> session/close。
 func runDemo() error {
 	tmpDir, err := os.MkdirTemp("", "go-agent-demo-*")
 	if err != nil {
@@ -202,11 +203,19 @@ func runDemo() error {
 	printEvents(eventBus, 50)
 
 	auditMu.Lock()
-	defer auditMu.Unlock()
 	fmt.Printf("审计记录：共 %d 条\n", len(auditEvents))
 	for _, ev := range auditEvents {
 		fmt.Printf("  - [%s] tool=%s risk=%s decision=%s err=%v duration=%dms (%s)\n",
 			ev.Timestamp, ev.ToolName, ev.Risk, ev.Decision, ev.Error, ev.DurationMs, ev.Summary)
+	}
+	auditMu.Unlock()
+
+	acpDir := filepath.Join(tmpDir, "acp-demo")
+	if err := os.MkdirAll(acpDir, 0o755); err != nil {
+		return err
+	}
+	if err := runAcpLoopbackDemo(acpDir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -341,6 +350,7 @@ func parsePositiveIntFlag(name, raw string, allowZero bool) (int, error) {
 }
 
 type cliOptions struct {
+	acp              bool
 	local            bool
 	interactive      bool
 	noStream         bool
@@ -365,7 +375,7 @@ type cliOptions struct {
 	words            []string
 }
 
-const usageLine = "go run . [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--hooks <file>] [--mcp-config <file>] [--max-concurrency <n>] [--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
+const usageLine = "go run . [--acp] [--local chat|responses|anthropic] [--base-url <url>] [--model <model>] [--workspace <dir>] [--session <id>] [--session-dir <dir>] [--resume] [--max-context-tokens <n>] [--hooks <file>] [--mcp-config <file>] [--max-concurrency <n>] [--trace-events] [--no-default-plugins] [--auto-approve] [--timeout <sec>] [--max-retries <n>] [--audit-log <file>] [--no-stream] [--interactive] [问题]"
 
 func parseCLIArgs(args []string) (cliOptions, error) {
 	opts := cliOptions{
@@ -379,6 +389,8 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--acp":
+			opts.acp = true
 		case arg == "--local":
 			opts.local = true
 		case arg == "--interactive":
@@ -597,6 +609,38 @@ func run(args []string) error {
 		return err
 	}
 
+	var auditLogger AuditLogger
+	if opts.auditLogPath != "" {
+		var closeAudit func() error
+		auditLogger, closeAudit, err = newJSONLAuditLogger(opts.auditLogPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = closeAudit() }()
+	}
+
+	// --acp 模式：作为标准 ACP v1 stdio JSON-RPC 2.0 服务端运行，严禁向 stdout 打印任何非协议文本。
+	if opts.acp {
+		_, _ = fmt.Fprintf(os.Stderr, "[acp] Go Coding Agent ACP v1 Server 已就绪（protocol=%s model=%s workspace=%s）\n",
+			protocol, client.Model, realWorkspace)
+		server := NewAcpServer(os.Stdin, os.Stdout, AcpServerConfig{
+			DefaultWorkspace: realWorkspace,
+			SessionDir:       strings.TrimSpace(opts.sessionDir),
+			Protocol:         protocol,
+			Model:            client.Model,
+			BaseClient:       &client,
+			AutoApprove:      opts.autoApprove,
+			TraceEvents:      opts.traceEvents,
+			NoDefaultPlugins: opts.noDefaultPlugins,
+			HooksPath:        opts.hooksPath,
+			McpConfigPath:    opts.mcpConfigPath,
+			MaxConcurrency:   opts.maxConcurrency,
+			MaxContextTokens: opts.maxContextTokens,
+			AuditLogger:      auditLogger,
+		})
+		return server.Run()
+	}
+
 	sessionDir := strings.TrimSpace(opts.sessionDir)
 	if sessionDir == "" {
 		sessionDir = DefaultSessionDir(realWorkspace)
@@ -634,16 +678,6 @@ func run(args []string) error {
 		}
 	} else {
 		sessionID = NewSessionID()
-	}
-
-	var auditLogger AuditLogger
-	if opts.auditLogPath != "" {
-		var closeAudit func() error
-		auditLogger, closeAudit, err = newJSONLAuditLogger(opts.auditLogPath)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = closeAudit() }()
 	}
 
 	// 与后续多轮对话共用同一个 Scanner，确保审批提示和 REPL 轮流读取 os.Stdin 不会互相抢缓冲。
@@ -710,6 +744,7 @@ func run(args []string) error {
 	// 在所有插件、MCP 工具与 SubAgent 编排工具注册完成后，再把自定义工具列表同步给 SDK 客户端。
 	client.ExtraTools = pluginManager.ExtraToolDefs()
 	agent.Complete = client.Complete
+	agent.CompleteWithContext = client.CompleteWithContext
 
 	if loadedSession != nil {
 		agent.ApplySession(*loadedSession)

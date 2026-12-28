@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,13 @@ import (
 const (
 	systemPrompt = "你是编程助手，可使用工作目录内的工具协助完成任务：runtime_version（查询 Go 版本）、list_files（列目录）、read_file（读文件）、write_file（写文件）、edit_file（精确编辑文件）、shell（执行命令）。查询本机或文件信息时必须调用对应工具，不要猜测；若用户拒绝了某次高风险工具调用，请尊重拒绝并给出清晰说明或替代建议。"
 	maxSteps     = 12
+)
+
+var (
+	// ErrTurnCancelled 表示当前对话轮次在收到取消信号（如 ACP session/cancel）后被中止并回滚。
+	ErrTurnCancelled = errors.New("本轮对话已取消")
+	// ErrMaxStepsReached 表示单轮模型/工具迭代达到最大步数上限。
+	ErrMaxStepsReached = errors.New("已达到模型调用上限")
 )
 
 // Object 类似 Java 的 Map<String, Object>，用来保存协议原始消息结构。
@@ -65,6 +73,7 @@ const (
 
 // ApprovalRequest 封装一次需要审批的工具调用上下文，交给 Approver 决策。
 type ApprovalRequest struct {
+	CallID   string
 	ToolName string
 	Risk     RiskLevel
 	Summary  string
@@ -95,28 +104,29 @@ type AuditLogger func(AuditEvent)
 
 // 一个 Agent 只处理一个串行会话。Items 保留供应商原生消息结构。
 type Agent struct {
-	Protocol         string
-	Model            string
-	Complete         Complete
-	WorkspaceRoot    string
-	Approver         Approver
-	AuditLogger      AuditLogger
-	SessionID        string
-	SessionStore     *SessionStore
-	MaxContextTokens int
-	CompactRatio     float64
-	KeepRecentTurns  int
-	MaxSteps         int
-	AllowedTools     map[string]bool
-	EventBus         *EventBus
-	Hooks            *HookRegistry
-	Plugins          *PluginManager
-	history          []Object
-	sessionApproved  map[string]bool
-	usageMu          sync.Mutex
-	usage            SessionUsage
-	compactions      int
-	createdAt        string
+	Protocol            string
+	Model               string
+	Complete            Complete
+	CompleteWithContext func(context.Context, []Object, Emit) (Reply, error)
+	WorkspaceRoot       string
+	Approver            Approver
+	AuditLogger         AuditLogger
+	SessionID           string
+	SessionStore        *SessionStore
+	MaxContextTokens    int
+	CompactRatio        float64
+	KeepRecentTurns     int
+	MaxSteps            int
+	AllowedTools        map[string]bool
+	EventBus            *EventBus
+	Hooks               *HookRegistry
+	Plugins             *PluginManager
+	history             []Object
+	sessionApproved     map[string]bool
+	usageMu             sync.Mutex
+	usage               SessionUsage
+	compactions         int
+	createdAt           string
 }
 
 func (a *Agent) effectiveEventBus() *EventBus {
@@ -295,6 +305,8 @@ func (a *Agent) SaveSession() (string, error) {
 		SessionID:   a.SessionID,
 		Protocol:    a.Protocol,
 		Model:       a.Model,
+		Cwd:         a.WorkspaceRoot,
+		Title:       deriveSessionTitle(a.history),
 		CreatedAt:   a.createdAt,
 		UpdatedAt:   now,
 		History:     slices.Clone(a.history),
@@ -419,16 +431,30 @@ func (a *Agent) recordUsage(reply Reply) {
 	a.usageMu.Unlock()
 }
 
-func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr error) {
+// Send 使用默认无取消信号上下文执行一轮对话，保持与前序阶段 100% 兼容。
+func (a *Agent) Send(question string, emit Emit) (string, error) {
+	return a.SendWithContext(context.Background(), question, emit)
+}
+
+// SendWithContext 执行一轮完整对话并支持 context 取消（供 ACP session/cancel 使用）：
+// 在每个模型步前、模型返回后、工具审批与执行前后均检查 ctx.Err()；
+// 一旦取消立即返回 ErrTurnCancelled，并丢弃未提交的 pending 历史，绝不污染内存或磁盘 SessionStore。
+func (a *Agent) SendWithContext(ctx context.Context, question string, emit Emit) (finalText string, finalErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(question) == "" {
 		return "", errors.New("问题不能为空")
+	}
+	if ctx.Err() != nil {
+		return "", ErrTurnCancelled
 	}
 	turnStart := time.Now()
 	lastStep := 0
 	a.emitEvent(EventTurnStart, 0, Object{
 		"question": truncateRunes(question, 200),
 	})
-	// defer 保证无论本轮成功还是失败，都会成对发布 turn_end 生命周期事件。
+	// defer 保证无论本轮成功、失败还是被取消，都会成对发布 turn_end 生命周期事件。
 	defer func() {
 		data := Object{
 			"success":      finalErr == nil,
@@ -437,15 +463,21 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 		}
 		if finalErr != nil {
 			data["error"] = finalErr.Error()
+			if errors.Is(finalErr, ErrTurnCancelled) {
+				data["cancelled"] = true
+			}
 		}
 		a.emitEvent(EventTurnEnd, lastStep, data)
 	}()
 
-	// 复制已提交的历史，确保本轮失败时不会污染 a.history 与磁盘上的会话文件。
+	// 复制已提交的历史，确保本轮失败或取消时不会污染 a.history 与磁盘上的会话文件。
 	pending := slices.Clone(a.history)
 	pending = append(pending, Object{"role": "user", "content": question})
 	pendingCompactions := 0
 	if a.shouldAutoCompact(pending) {
+		if ctx.Err() != nil {
+			return "", ErrTurnCancelled
+		}
 		compacted, res := a.compactHistory(pending)
 		if res.Compacted {
 			pending = compacted
@@ -464,6 +496,9 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 	stepsLimit := a.effectiveMaxSteps()
 	// Go 1.22 起支持 range 整数，等价于 Java 的 for (int step = 0; step < stepsLimit; step++)。
 	for step := range stepsLimit {
+		if ctx.Err() != nil {
+			return "", ErrTurnCancelled
+		}
 		stepNum := step + 1
 		lastStep = stepNum
 		a.emitEvent(EventLLMRequest, stepNum, Object{
@@ -472,8 +507,24 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 			"message_count": len(pending),
 			"streaming":     emit != nil,
 		})
-		// Go 用第二个返回值报告错误，对应 Java 中需要处理的异常。
-		reply, err := a.Complete(pending, emit)
+		// 优先调用支持 context 取消的 CompleteWithContext，未设置时兼容旧 Complete 签名。
+		var (
+			reply Reply
+			err   error
+		)
+		if a.CompleteWithContext != nil {
+			reply, err = a.CompleteWithContext(ctx, pending, emit)
+		} else if a.Complete != nil {
+			reply, err = a.Complete(pending, emit)
+		} else {
+			err = errors.New("未配置模型 Complete 函数")
+		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			a.emitEvent(EventLLMResponse, stepNum, Object{
+				"error": ErrTurnCancelled.Error(),
+			})
+			return "", ErrTurnCancelled
+		}
 		if err != nil {
 			a.emitEvent(EventLLMResponse, stepNum, Object{
 				"error": err.Error(),
@@ -496,6 +547,9 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 		// 切片后的 ... 表示把元素逐个展开传给 append，类似 Java 的 addAll。
 		pending = append(pending, reply.Items...)
 		if len(reply.Calls) == 0 {
+			if ctx.Err() != nil {
+				return "", ErrTurnCancelled
+			}
 			if strings.TrimSpace(reply.Text) == "" {
 				return "", errors.New("模型回复为空")
 			}
@@ -512,9 +566,13 @@ func (a *Agent) Send(question string, emit Emit) (finalText string, finalErr err
 			// 已到最后一步，不再执行无后续模型可消费的工具调用。
 			break
 		}
-		pending = append(pending, a.toolResults(reply.Calls, stepNum)...)
+		results, cancelErr := a.toolResultsWithContext(ctx, reply.Calls, stepNum)
+		if cancelErr != nil {
+			return "", cancelErr
+		}
+		pending = append(pending, results...)
 	}
-	return "", fmt.Errorf("已达到 %d 次模型调用上限", stepsLimit)
+	return "", fmt.Errorf("已达到 %d 次模型调用上限: %w", stepsLimit, ErrMaxStepsReached)
 }
 
 func (a *Agent) emitAudit(event AuditEvent) {
@@ -525,16 +583,30 @@ func (a *Agent) emitAudit(event AuditEvent) {
 
 // executeWithApproval 兼容单测直接调用，按完整 Hook -> 审批 -> 执行 -> 后置 Hook 流程执行单个工具。
 func (a *Agent) executeWithApproval(call Call) (string, bool) {
-	return a.executeToolCall(call, 0)
+	text, failed, _ := a.executeToolCallWithContext(context.Background(), call, 0)
+	return text, failed
 }
 
-// executeToolCall 按固定顺序执行单次工具调用：
-// 1. 发布 tool_before 事件；
-// 2. 串行执行 beforeTool Hooks（拦截则跳过审批与执行，写入 blocked_by_hook 审计并发布 tool_after）；
-// 3. 风险审批与工具执行（同时支持内置工具与插件自定义工具）；
-// 4. 串行执行 afterTool Hooks（脱敏/转换输出）；
-// 5. 写入审计日志并发布 tool_after 事件。
+// executeToolCall 兼容旧签名，委托给支持取消检查的 executeToolCallWithContext。
 func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
+	text, failed, _ := a.executeToolCallWithContext(context.Background(), call, step)
+	return text, failed
+}
+
+// executeToolCallWithContext 按固定顺序执行单次工具调用（并支持 context 取消）：
+// 1. 发布 tool_before 事件（含 args 供 ACP tool_call 使用）；
+// 2. 串行执行 beforeTool Hooks（拦截则跳过审批与执行，写入 blocked_by_hook 审计并发布 tool_after）；
+// 3. 风险审批与工具执行（审批前后均检查 ctx.Err()，被取消则不执行工具并立即返回 ErrTurnCancelled）；
+// 4. 串行执行 afterTool Hooks（脱敏/转换输出）；
+// 5. 写入审计日志并发布 tool_after 事件（含 output_preview 供 ACP tool_call_update 使用）。
+func (a *Agent) executeToolCallWithContext(ctx context.Context, call Call, step int) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", true, ErrTurnCancelled
+	}
+
 	summary := summarizeCall(call)
 	timestamp := time.Now().UTC().Format(time.RFC3339Nano)
 
@@ -545,6 +617,7 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 			"call_id":   call.ID,
 			"risk":      "",
 			"summary":   summary,
+			"args":      cloneObject(call.Args),
 		})
 		a.emitAudit(AuditEvent{
 			Timestamp:  timestamp,
@@ -559,14 +632,15 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 			msg = "当前 SubAgent 不允许调用工具: " + call.Name
 		}
 		a.emitEvent(EventToolAfter, step, Object{
-			"tool_name":     call.Name,
-			"call_id":       call.ID,
-			"decision":      string(Deny),
-			"error":         true,
-			"duration_ms":   int64(0),
-			"output_length": len(msg),
+			"tool_name":      call.Name,
+			"call_id":        call.ID,
+			"decision":       string(Deny),
+			"error":          true,
+			"duration_ms":    int64(0),
+			"output_length":  len(msg),
+			"output_preview": truncateRunes(msg, 2000),
 		})
-		return msg, true
+		return msg, true, nil
 	}
 
 	// 1. 发布 tool_before 生命周期事件
@@ -575,6 +649,7 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 		"call_id":   call.ID,
 		"risk":      string(def.Risk),
 		"summary":   summary,
+		"args":      cloneObject(call.Args),
 	})
 
 	// 2. 串行运行 beforeTool Hooks（在审批与执行之前）
@@ -602,20 +677,36 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 		})
 		msg := "Hook 拦截了本次工具调用（" + call.Name + "）：" + reason
 		a.emitEvent(EventToolAfter, step, Object{
-			"tool_name":     call.Name,
-			"call_id":       call.ID,
-			"risk":          string(def.Risk),
-			"decision":      string(BlockedByHook),
-			"error":         true,
-			"duration_ms":   int64(0),
-			"output_length": len(msg),
-			"reason":        reason,
+			"tool_name":      call.Name,
+			"call_id":        call.ID,
+			"risk":           string(def.Risk),
+			"decision":       string(BlockedByHook),
+			"error":          true,
+			"duration_ms":    int64(0),
+			"output_length":  len(msg),
+			"output_preview": truncateRunes(msg, 2000),
+			"reason":         reason,
 		})
-		return msg, true
+		return msg, true, nil
 	}
 	if updatedCtx.Args != nil {
 		call.Args = updatedCtx.Args
 		summary = summarizeCall(call)
+	}
+
+	if ctx.Err() != nil {
+		msg := ErrTurnCancelled.Error()
+		a.emitEvent(EventToolAfter, step, Object{
+			"tool_name":      call.Name,
+			"call_id":        call.ID,
+			"risk":           string(def.Risk),
+			"decision":       string(Deny),
+			"error":          true,
+			"duration_ms":    int64(0),
+			"output_length":  len(msg),
+			"output_preview": msg,
+		})
+		return "", true, ErrTurnCancelled
 	}
 
 	// 3. 风险审批检查
@@ -628,11 +719,36 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 			decision = Deny
 			if a.Approver != nil {
 				decision = a.Approver(ApprovalRequest{
+					CallID:   call.ID,
 					ToolName: call.Name,
 					Risk:     def.Risk,
 					Summary:  summary,
 					Args:     call.Args,
 				})
+			}
+			// 若等待审批期间收到取消信号，绝不执行工具，立即向上返回 ErrTurnCancelled。
+			if ctx.Err() != nil {
+				msg := ErrTurnCancelled.Error()
+				a.emitAudit(AuditEvent{
+					Timestamp:  timestamp,
+					ToolName:   call.Name,
+					Risk:       def.Risk,
+					Decision:   Deny,
+					DurationMs: 0,
+					Error:      true,
+					Summary:    summary,
+				})
+				a.emitEvent(EventToolAfter, step, Object{
+					"tool_name":      call.Name,
+					"call_id":        call.ID,
+					"risk":           string(def.Risk),
+					"decision":       string(Deny),
+					"error":          true,
+					"duration_ms":    int64(0),
+					"output_length":  len(msg),
+					"output_preview": msg,
+				})
+				return "", true, ErrTurnCancelled
 			}
 			switch decision {
 			case AllowOnce:
@@ -655,15 +771,16 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 				})
 				msg := "用户拒绝了本次工具调用（" + call.Name + "）"
 				a.emitEvent(EventToolAfter, step, Object{
-					"tool_name":     call.Name,
-					"call_id":       call.ID,
-					"risk":          string(def.Risk),
-					"decision":      string(Deny),
-					"error":         true,
-					"duration_ms":   int64(0),
-					"output_length": len(msg),
+					"tool_name":      call.Name,
+					"call_id":        call.ID,
+					"risk":           string(def.Risk),
+					"decision":       string(Deny),
+					"error":          true,
+					"duration_ms":    int64(0),
+					"output_length":  len(msg),
+					"output_preview": msg,
 				})
-				return msg, true
+				return msg, true, nil
 			}
 		}
 	}
@@ -703,21 +820,31 @@ func (a *Agent) executeToolCall(call Call, step int) (string, bool) {
 		Summary:    summary,
 	})
 	a.emitEvent(EventToolAfter, step, Object{
-		"tool_name":     call.Name,
-		"call_id":       call.ID,
-		"risk":          string(def.Risk),
-		"decision":      string(decision),
-		"error":         failed,
-		"duration_ms":   durationMs,
-		"output_length": len(text),
+		"tool_name":      call.Name,
+		"call_id":        call.ID,
+		"risk":           string(def.Risk),
+		"decision":       string(decision),
+		"error":          failed,
+		"duration_ms":    durationMs,
+		"output_length":  len(text),
+		"output_preview": truncateRunes(text, 2000),
 	})
-	return text, failed
+	if ctx.Err() != nil {
+		return "", true, ErrTurnCancelled
+	}
+	return text, failed, nil
 }
 
-func (a *Agent) toolResults(calls []Call, step int) []Object {
+func (a *Agent) toolResultsWithContext(ctx context.Context, calls []Call, step int) ([]Object, error) {
 	var items []Object
 	for _, call := range calls {
-		text, failed := a.executeToolCall(call, step)
+		if ctx.Err() != nil {
+			return nil, ErrTurnCancelled
+		}
+		text, failed, cancelErr := a.executeToolCallWithContext(ctx, call, step)
+		if cancelErr != nil {
+			return nil, cancelErr
+		}
 		switch a.Protocol {
 		case "chat":
 			items = append(items, Object{"role": "tool", "tool_call_id": call.ID, "content": text})
@@ -728,9 +855,9 @@ func (a *Agent) toolResults(calls []Call, step int) []Object {
 		}
 	}
 	if a.Protocol == "anthropic" {
-		return []Object{{"role": "user", "content": items}}
+		return []Object{{"role": "user", "content": items}}, nil
 	}
-	return items
+	return items, nil
 }
 
 // newJSONLAuditLogger 创建追加写入 JSONL（每行一条 JSON）的审计日志记录器。

@@ -24,6 +24,8 @@ type SessionRecord struct {
 	SessionID   string       `json:"session_id"`
 	Protocol    string       `json:"protocol"`
 	Model       string       `json:"model"`
+	Cwd         string       `json:"cwd,omitempty"`
+	Title       string       `json:"title,omitempty"`
 	CreatedAt   string       `json:"created_at"`
 	UpdatedAt   string       `json:"updated_at"`
 	History     []Object     `json:"history"`
@@ -31,11 +33,13 @@ type SessionRecord struct {
 	Compactions int          `json:"compactions"`
 }
 
-// SessionSummary 用于 /sessions 列表展示的精简元数据。
+// SessionSummary 用于 /sessions 与 ACP session/list 列表展示的精简元数据。
 type SessionSummary struct {
 	SessionID    string `json:"session_id"`
 	Protocol     string `json:"protocol"`
 	Model        string `json:"model"`
+	Cwd          string `json:"cwd,omitempty"`
+	Title        string `json:"title,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
 	MessageCount int    `json:"message_count"`
 	TotalTokens  int64  `json:"total_tokens"`
@@ -205,10 +209,16 @@ func (s *SessionStore) List() ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
+		title := strings.TrimSpace(rec.Title)
+		if title == "" {
+			title = deriveSessionTitle(rec.History)
+		}
 		summaries = append(summaries, SessionSummary{
 			SessionID:    rec.SessionID,
 			Protocol:     rec.Protocol,
 			Model:        rec.Model,
+			Cwd:          rec.Cwd,
+			Title:        title,
 			UpdatedAt:    rec.UpdatedAt,
 			MessageCount: len(rec.History),
 			TotalTokens:  rec.Usage.TotalTokens,
@@ -255,4 +265,18 @@ func parseSessionTime(raw string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339, raw)
+}
+
+// deriveSessionTitle 从历史消息中提取第一条非摘要用户提问作为简洁会话标题（供 ACP session/list 展示）。
+func deriveSessionTitle(history []Object) string {
+	for _, turn := range groupHistoryIntoTurns(history) {
+		if isSummaryTurn(turn) {
+			continue
+		}
+		d := digestTurn(turn)
+		if d.userText != "" {
+			return truncateRunes(collapseWhitespace(d.userText), 60)
+		}
+	}
+	return ""
 }

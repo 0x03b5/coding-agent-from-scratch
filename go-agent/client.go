@@ -183,9 +183,17 @@ func (c Client) effectiveRetries() int {
 
 // requestContext 为单次 Complete 调用创建总超时上下文（覆盖所有重试尝试）。
 func (c Client) requestContext() (context.Context, context.CancelFunc) {
+	return c.requestContextWithParent(context.Background())
+}
+
+// requestContextWithParent 基于父级 context 创建带总超时的请求上下文，便于 ACP session/cancel 立即中断在途模型流。
+func (c Client) requestContextWithParent(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	attemptTimeout := c.effectiveTimeout()
 	totalTimeout := attemptTimeout * time.Duration(c.effectiveRetries()+1)
-	return context.WithTimeout(context.Background(), totalTimeout)
+	return context.WithTimeout(parent, totalTimeout)
 }
 
 func (c Client) newOpenAIClient() openai.Client {
@@ -222,7 +230,12 @@ func (c Client) newAnthropicClient() anthropic.Client {
 
 // Complete 使用官方 SDK 发起单次模型请求，根据 emit 是否为 nil 自动选择流式或非流式。
 func (c Client) Complete(history []Object, emit Emit) (Reply, error) {
-	ctx, cancel := c.requestContext()
+	return c.CompleteWithContext(context.Background(), history, emit)
+}
+
+// CompleteWithContext 支持传入可取消的 context（供 ACP session/cancel 实时中断模型请求）。
+func (c Client) CompleteWithContext(parentCtx context.Context, history []Object, emit Emit) (Reply, error) {
+	ctx, cancel := c.requestContextWithParent(parentCtx)
 	defer cancel()
 
 	start := time.Now()
