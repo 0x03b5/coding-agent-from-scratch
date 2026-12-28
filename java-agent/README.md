@@ -1,25 +1,25 @@
 # Java Coding Agent
 
-> **当前分支：`stage-6-mcp-subagent`（第六阶段：MCP 客户端、SubAgent 委派与虚拟线程并发任务调度）**
+> **当前分支：`stage-7-acp-server`（第七阶段：标准 ACP v1 双向 stdio JSON-RPC 2.0 服务端，接入外部 Coding Agent 客户端）**
 >
-> **与上一阶段（`stage-5-events-hooks`）的区别与强化点**：
-> - **灵活 JSON Schema 透传（`AgentTool.rawInputSchema()` + 三协议官方 SDK 适配）**：在完全保持原有 `ToolSchema` 向后兼容的前提下，为 `AgentTool` 新增默认 `rawInputSchema()`；`OpenAiChatClient`、`OpenAiResponsesClient` 与 `AnthropicClient` 统一按通用 JSON Schema 树序列化工具参数，完整支持外部 MCP 工具任意 Schema 及 `run_parallel_tasks` 的嵌套数组对象（`tasks: array of objects`）。
-> - **原生 stdio JSON-RPC 2.0 MCP 客户端（`mcp/` 包）**：
->   - `McpConfigLoader` 自动探测加载 `<workspaceRoot>/.agent/mcp.json`（或通过 `--mcp-config <file>` 显式指定），支持标准 `mcpServers` 格式（`command`、`args`、`env`、`timeout_seconds`）。
->   - `McpStdioClient`（`AutoCloseable`）基于 `ProcessBuilder` 与虚拟线程异步收发实现 `initialize` → `notifications/initialized` → `tools/list` → `tools/call` 全流程，按整型 `id` 关联响应，安全忽略 stderr 与无 `id` 服务端通知，强制单次调用超时并在退出时清理子进程。
->   - `McpManager` + `McpToolAdapter` 将远端工具以 **`mcp__<serverName>__<toolName>`** 命名空间注册进 `PluginManager`；`readOnlyHint == true` 映射为 `ToolRisk.READ_ONLY`，其余默认为 `ToolRisk.EXEC`，统一纳入 `before_tool` / `after_tool` Hook（含 `safety-guard` 与 `secret-redactor`）、`ToolApprover`、`EventBus` 与 `JsonlAuditLogger`。
-> - **隔离 SubAgent 委派与 Java 25 虚拟线程有界并发调度（`subagent/` 包）**：
->   - `SubAgentRunner` 为每次子任务创建**独立上下文的子 `Agent`**（全新历史、按 `research` / `reviewer` / `implementer` 角色定制系统提示、步数上限默认 6 / 最大 8），共享父级 `EventBus`、`HookRegistry` 与 `AuditLogger`，并强制执行**递归深度守卫**（子代理永不获得 `delegate_task` 或 `run_parallel_tasks`）。
->   - 默认只读安全边界：`allow_write=false` 仅暴露只读工具（`runtime_version`、`list_files`、`read_file`）；`allow_write=true` 虽开放写入与 Shell 工具，但仍强制走父级 `ToolApprover`（默认 fail-closed）与安全 Hook。
->   - `TaskScheduler` 使用 Java 25 虚拟线程（`Executors.newVirtualThreadPerTaskExecutor()`）+ `Semaphore(maxConcurrency)` 实现有界并发（默认 `3`，上限 `5`），结果严格按输入顺序返回，单个子任务失败绝不影响同批次兄弟任务；同时自动汇总子代理 Token 消耗到父级 `Agent.recordExternalUsage(...)`（`/usage`）并发布 `subagent_start` / `subagent_end` 生命周期事件。
->   - 内置 `SubAgentPlugin`（`subagent-orchestrator`）自动注册 `delegate_task` 与 `run_parallel_tasks` 两项工具。
-> - **CLI 与 REPL 观测增强**：新增 `--mcp-config <file>`、`--max-concurrency <n>`、`--help` 参数与 `/mcp`、`/tasks [n]` 交互命令，同时完整保留 Stage 3–5 的文件/Shell 沙箱、官方 SDK、会话持久化、上下文压缩、事件总线、插件与 Shell Hook 能力。
+> **与上一阶段（`stage-6-mcp-subagent`）的区别与强化点**：
+> - **协作式轮次取消与步数上限精确分类（`TurnCancelledException` + `MaxStepsExceededException`）**：
+>   - 为 `Agent.send(..., BooleanSupplier isCancelled)` 与 `AgentLoop.run(..., BooleanSupplier isCancelled)` 增加协作式取消检查（兼容 `Thread.isInterrupted()`），在自动压缩前/后、每步 LLM 调用前后、流式回调期间、权限审批前后、工具执行后与最终提交前均即时响应取消信号；取消后自动丢弃未提交的内存历史与 Token 统计，绝不污染磁盘上的 `SessionStore` 会话文件。
+>   - 新增 `MaxStepsExceededException`（继承自 `IllegalStateException`，100% 保持既有 API 与测试向后兼容），使 ACP Server 能将步数耗尽精确映射为 `stopReason = "max_turn_requests"`；同时为 `ApprovalRequest` 补充向后兼容的 `toolUseId` 字段，并为 `tool_before` / `tool_after` 事件补充 `input`、`summary`、`outputPreview`（已由 `secret-redactor` 脱敏），驱动实时结构化工具状态推送。
+> - **标准 ACP v1 双向 stdio JSON-RPC 2.0 服务端（`io.github.x03b5.agent.acp` 包）**：
+>   - `AcpServer` 基于换行分隔 JSON-RPC 2.0（NDJSON）实现双向通信：主读取循环位于调用线程，`session/prompt` 异步派发到 Java 25 虚拟线程（`Executors.newVirtualThreadPerTaskExecutor()`），确保主读取循环持续畅通以实时接收客户端返回的 `session/request_permission` 响应与 `session/cancel` 取消通知。
+>   - 完整实现 `initialize`、`session/new`、`session/list`、`session/load`（支持历史 `user_message_chunk` / `agent_message_chunk` 回放）、`session/prompt`（实时流式 `agent_message_chunk` + `tool_call` + `tool_call_update`）、`session/cancel`（通知/请求双支持）与 `session/close`，并严格遵循 JSON-RPC 2.0 错误码（`-32700` / `-32601` / `-32602` / `-32603`）。
+>   - **双向权限审批桥接（默认 fail-closed）**：未开启 `--auto-approve` 时，所有非只读工具与高风险 MCP 工具将通过 Agent → Client 反向请求 `session/request_permission` 向客户端弹窗审批（`allow_once` / `allow_always` / `reject_once`）；任何拒绝、取消、未知 `optionId`、错误或超时均严格映射为 `DENY`。
+>   - **完整继承 Stage 3–6 全套能力**：每个 ACP 会话均独立绑定 `cwd` 沙箱、官方 OpenAI/Anthropic SDK、`SessionStore`、`ContextCompactor`、`EventBus`、`HookRegistry`、`SafetyGuardPlugin`、`SecretRedactorPlugin`、`.agent/hooks.json`、`.agent/mcp.json` + 客户端传入 `mcpServers`，以及虚拟线程并发 `SubAgentPlugin`。
+> - **CLI `--acp` 模式与升级版离线演示**：
+>   - 新增 `--acp` 启动参数（所有状态与 `--trace-events` 诊断日志严格输出到 `stderr`，零污染 `stdout` 协议流），兼容全部 Stage 4–6 参数。
+>   - 无参数离线演示在保留 Stage 6 真实 stdio MCP + 并发 SubAgent 全链路演练的基础上，新增 **Stage 7 ACP v1 内存管道回环演示**（`initialize` → `session/new` → `session/prompt` + 双向 `session/request_permission` → `session/list` → `session/load` → `session/close`）。
 
 ## 分支演进路径
 
 可按学习顺序切换各阶段分支对照阅读（`main` 持续跟踪最新生产主线）：
 
-`stage-1-basic-loop` → `stage-2-multi-protocol` → `stage-3-tools-approval` → `stage-4-session-context` → `stage-5-events-hooks` → `stage-6-mcp-subagent`
+`stage-1-basic-loop` → `stage-2-multi-protocol` → `stage-3-tools-approval` → `stage-4-session-context` → `stage-5-events-hooks` → `stage-6-mcp-subagent` → `stage-7-acp-server`
 
 | 分支 | 关注重点 | 核心新增能力 |
 | --- | --- | --- |
@@ -28,128 +28,179 @@
 | `stage-3-tools-approval` | 理解 Coding Agent 文件/Shell 工具、工作目录沙箱与风险分级审批 | `Workspace`、6 工具与 `ToolApprover` |
 | `stage-4-session-context` | 官方 SDK 生产化、可观测性与长会话持久化/上下文压缩 | 官方 `openai-java` + `anthropic-java`、`SessionStore`、`ContextCompactor`、`JsonlAuditLogger` |
 | `stage-5-events-hooks` | 事件总线、插件扩展体系、前后置 Hook 管道与外部声明式 Shell Hook | `EventBus`、`HookRegistry`、`ShellHookLoader`、`PluginManager`、`SafetyGuardPlugin`、`SecretRedactorPlugin`、`ConsoleTracerPlugin` |
-| **`stage-6-mcp-subagent`（当前）** | MCP（stdio JSON-RPC 2.0）外部工具集成、SubAgent 隔离委派与虚拟线程并发任务调度 | `McpStdioClient`、`McpManager`、`McpConfigLoader`、`McpToolAdapter`、`SubAgentRunner`、`TaskScheduler`、`SubAgentPlugin`（`delegate_task` / `run_parallel_tasks`） |
+| `stage-6-mcp-subagent` | MCP（stdio JSON-RPC 2.0）外部工具集成、SubAgent 隔离委派与虚拟线程并发任务调度 | `McpStdioClient`、`McpManager`、`McpConfigLoader`、`McpToolAdapter`、`SubAgentRunner`、`TaskScheduler`、`SubAgentPlugin` |
+| **`stage-7-acp-server`（当前）** | 标准 ACP v1 双向 stdio JSON-RPC 2.0 服务端、协作式轮次取消与外部客户端接入 | `AcpServer`、`AcpProtocol`、`AcpServerConfig`、`AcpSessionFactory`、`AcpSessionRuntime`、`TurnCancelledException`、`MaxStepsExceededException`、`--acp` |
+
+## ACP v1 协议方法与交互流
+
+### 支持的 JSON-RPC 2.0 方法一览
+
+| 方向 | 方法 | 形式 | 说明 |
+| --- | --- | --- | --- |
+| Client → Agent | `initialize` | Request | 协商 `protocolVersion: 1`，返回 `agentInfo`（`java-agent` `0.7.0`）与 `agentCapabilities`（`loadSession: true`、`embeddedContext: true`、`sessionCapabilities.list: {}`） |
+| Client → Agent | `session/new` | Request | 校验 `cwd`（缺省回退默认工作目录），连接工作区 `.agent/mcp.json` 与可选 `mcpServers`，保存初始会话并返回 `{ sessionId }` |
+| Client → Agent | `session/list` | Request | 合并磁盘 `SessionStore` 与内存活跃会话，按更新时间倒序返回 `{ sessions: [{ sessionId, cwd, title, updatedAt }] }` |
+| Client → Agent | `session/load` | Request | 恢复持久化 `SessionRecord`，先通过 `session/update` 回放 `user_message_chunk` / `agent_message_chunk` 历史，再返回 `{ sessionId }` |
+| Client → Agent | `session/prompt` | Request | 在虚拟线程中异步执行对话（支持 `text` / `resource` 内容块与字符串），流式推送 `session/update`，完成后返回 `{ stopReason: "end_turn" \| "cancelled" \| "max_turn_requests" }` |
+| Client → Agent | `session/cancel` | Notification / Request | 标记活跃轮次取消、立即唤醒挂起的权限审批 Future 并中断执行线程，使 `session/prompt` 返回 `stopReason: "cancelled"` 且回滚未提交状态 |
+| Client → Agent | `session/close` | Request | 取消活跃轮次（如有）、移除会话并关闭会话级 MCP 子进程，返回 `{}` |
+| Agent → Client | `session/update` | Notification | 实时推送 `agent_message_chunk`、`user_message_chunk`、`tool_call`（`pending`）与 `tool_call_update`（`completed` / `failed`） |
+| Agent → Client | `session/request_permission` | Request | 非只读工具执行前向客户端发起交互审批（`allow_once` / `allow_always` / `reject_once`），严格 fail-closed |
+
+### 双向通信时序图
+
+```mermaid
+sequenceDiagram
+    participant Client as ACP Client (T3 Code / Zed / CLI)
+    participant Reader as AcpServer Reader Loop (stdio)
+    participant Worker as Prompt Virtual Thread (AgentLoop)
+
+    Client->>Reader: initialize
+    Reader-->>Client: { protocolVersion: 1, agentInfo, agentCapabilities }
+
+    Client->>Reader: session/new { cwd, mcpServers? }
+    Reader-->>Client: { sessionId }
+
+    Client->>Reader: session/prompt { sessionId, prompt }
+    Reader->>Worker: 派发虚拟线程执行（Reader 保持不阻塞）
+
+    Worker-->>Client: session/update (tool_call: status=pending)
+    Worker-->>Client: session/request_permission (id=1, options=[allow_once, allow_always, reject_once])
+    Note over Worker: 挂起等待 CompletableFuture（或 session/cancel）
+
+    Client->>Reader: JSON-RPC Response (id=1, outcome=selected, optionId=allow_once)
+    Reader->>Worker: resolve pending Future
+    Worker-->>Client: session/update (tool_call_update: status=completed)
+    Worker-->>Client: session/update (agent_message_chunk: delta...)
+    Worker-->>Client: Response { stopReason: "end_turn" }
+
+    Client->>Reader: session/close { sessionId }
+    Reader-->>Client: {} (关闭会话级 MCP 子进程)
+```
 
 ## 核心架构与阅读顺序
 
-1. `mcp/McpServerConfig.java` / `McpConfigLoader.java` / `McpStdioClient.java` / `McpToolAdapter.java` / `McpManager.java` / `McpDemoServer.java`：stdio JSON-RPC 2.0 握手、工具发现、命名空间适配、风险映射与子进程清理。
-2. `subagent/SubAgentTask.java` / `SubAgentResult.java` / `TaskRecord.java` / `SubAgentRunner.java` / `TaskScheduler.java` / `DelegateTaskTool.java` / `RunParallelTasksTool.java` / `SubAgentPlugin.java`：子代理上下文隔离、角色提示词、递归深度守卫、Token Roll-up 与虚拟线程有界并发调度。
-3. `dto/ToolSchema.java` / `tools/AgentTool.java` / `OpenAiChatClient.java` / `OpenAiResponsesClient.java` / `AnthropicClient.java`：`rawInputSchema()` 灵活 JSON Schema 透传与三协议官方 SDK 适配。
-4. `events/AgentEvent.java` / `events/EventBus.java` / `hooks/*` / `plugins/*`：9 类统一生命周期事件（含 `subagent_start` / `subagent_end`）、Hook 管道与安全插件。
-5. `AgentLoop.java` / `Agent.java` / `SessionStore.java` / `ContextCompactor.java` / `AgentContext.java`：可配置步数上限、线程安全外部 Token 汇总、CLI/REPL 与 Stage 6 离线演示入口。
+1. `acp/AcpProtocol.java` / `acp/AcpServerConfig.java` / `acp/AcpSessionRuntime.java` / `acp/AcpSessionFactory.java` / `acp/AcpServer.java`：ACP v1 协议编解码、双向 JSON-RPC 2.0 帧同步、虚拟线程异步 `session/prompt`、`CompletableFuture` 权限桥接与取消协调。
+2. `TurnCancelledException.java` / `MaxStepsExceededException.java` / `Agent.java` / `AgentLoop.java` / `ApprovalRequest.java`：协作式取消检查、未提交状态回滚保护、步数上限异常细分与工具事件载荷增强。
+3. `mcp/*` 与 `subagent/*`：Stage 6 原生 stdio MCP 客户端与虚拟线程并发 SubAgent 调度（完整接入每个 ACP 会话）。
+4. `events/*` / `hooks/*` / `plugins/*`：Stage 5 事件总线、安全护栏、密钥脱敏与外部 Shell Hook。
+5. `AgentContext.java`：`--acp` 启动入口、CLI 参数解析、交互式 REPL 与 Stage 7 离线双阶段演示。
 
 ## 运行环境要求
 
 - **JDK 25**：项目使用 Java 25（`maven.compiler.release=25`，支持虚拟线程与 `IO.println` 等特性），仓库内附 `mise.toml` 方便统一工具链版本（可用 `mise exec -- mvn ...` 执行）。
-- **Maven 3.9+**，**零额外外部依赖**（仅使用 JDK 25 + Jackson + 官方 `openai-java` / `anthropic-java` + JUnit 5；离线演示与单元测试内置纯 Java `McpDemoServer`，不依赖 Python 或 Node.js）。
+- **Maven 3.9+**，**零额外外部依赖**（仅使用 JDK 25 + Jackson + 官方 `openai-java` / `anthropic-java` + JUnit 5）。
 - **`shell` 工具与 Shell Hook 平台说明**：在 macOS / Linux 下直接通过 `/bin/sh -c` 执行命令；在 Windows 上建议在 **WSL** 或 **Git Bash** 环境中运行。
-
-## 内置工具一览
-
-| 工具名 | 风险级别 | 默认审批行为 | 功能与边界 |
-| --- | --- | --- | --- |
-| `runtime_version` | `READ_ONLY` | 自动放行 | 返回当前 `Runtime.version()`（不接受任何参数） |
-| `list_files` | `READ_ONLY` | 自动放行 | 列出工作目录内指定子目录（默认 `.`）的非隐藏条目，按字典序最多 50 项，目录追加 `/` |
-| `read_file` | `READ_ONLY` | 自动放行 | 按行号（`1: ...`）读取 UTF-8 文本，支持 `offset`（默认 1）、`limit`（默认 200），单次上限 16KB |
-| `write_file` | `WRITE` | 需要审批 | 在工作目录内创建或覆盖 UTF-8 文本文件（自动创建父目录），返回字节与行数摘要 |
-| `edit_file` | `WRITE` | 需要审批 | 精确替换唯一匹配片段（`old_text` 非空；0 匹配或多重匹配直接报错） |
-| `shell` | `EXEC` | 需要审批 | 在 `workspaceRoot` 内通过 `/bin/sh -c` 执行命令，`timeout_seconds` 默认 15（上限 60），超时强杀，合并 stdout/stderr 截断至 8KB |
-| `delegate_task` | `READ_ONLY` | 自动放行（子写入走父审批） | 委派单条任务给隔离子代理（默认只读；`allow_write=true` 时子代理内每次写/命令操作仍走父级 `ToolApprover` 与 Hook） |
-| `run_parallel_tasks` | `READ_ONLY` | 自动放行（子写入走父审批） | 以有界并发调度 1~8 项隔离子代理任务（默认最大并发 3，上限 5），保序返回并隔离单任务故障 |
-| `mcp__<server>__<tool>` | `READ_ONLY` / `EXEC` | 取决于 `readOnlyHint` | 通过 `.agent/mcp.json` 或 `--mcp-config` 动态发现的外部 MCP 工具，统一经过 Hook、审批、事件与审计 |
 
 ## 离线演示（无需 API Key）
 
-无参数直接运行，会在系统临时目录内执行完整的 Stage 6 离线演示（自动清理 MCP 子进程与临时目录）：
-1. 启动纯 Java 本地 `McpDemoServer`，完成真实的 stdio JSON-RPC 2.0 握手并调用 `mcp__demo__word_count`（完整经过 `EventBus` 与 Hook）；
-2. 验证 `secret-redactor` 脱敏 `README.txt` 中的模拟密钥、`safety-guard` 在审批前拦截 `rm -rf /`；
-3. 调用 `run_parallel_tasks` 并发调度 2 个只读子代理（`research` + `reviewer`）检查文档与源码，并将子代理 Token 自动汇总到父级 `/usage`；
-4. 打印 `/mcp`、`/tasks`、`/plugins`、`/usage`、包含 `subagent_start` / `subagent_end` 的事件时间线与 JSONL 审计日志：
+无参数直接运行，自动在系统临时目录内依次执行：
+1. **Stage 6 全链路演练**：真实 stdio `McpDemoServer` 握手与调用、`secret-redactor` 脱敏、`safety-guard` 拦截 `rm -rf /`、`run_parallel_tasks` 并发调度 2 个只读子代理并汇总 Token；
+2. **Stage 7 ACP v1 回环演练**：通过内存双向管道连接真实 `AcpServer`，依次跑通 `initialize` → `session/new` → `session/prompt`（含流式 `agent_message_chunk`、`tool_call`、双向 `session/request_permission` 与 `tool_call_update`）→ `session/list` → `session/load`（历史回放）→ `session/close`：
 
 ```sh
-mvn -q compile exec:java
+mise exec -- mvn -q compile exec:java
 ```
 
-## Splash 说明
+## 接入外部 ACP 客户端与 CLI 示例
 
-**Splash** 是面向 macOS / Apple Silicon 的本机推理服务，默认监听 `http://127.0.0.1:18354/v1`，并在同一端口同时兼容 **OpenAI Chat Completions**、**OpenAI Responses** 和 **Anthropic Messages** 三种协议。因此本仓库将 Splash 设为 `--local` 模式的默认预设（地址 `http://127.0.0.1:18354/v1`，模型 `local/qwen4`，占位密钥 `"local"`），方便在单台开发机上零配置体验三种协议。
+### 1. 先编译准备运行类路径（或直接通过 Maven 启动）
+
+在将 `java-agent` 接入 T3 Code / Zed 等外部 ACP 客户端前，建议先执行一次编译，确保启动时 `stdout` 零构建噪音（`mvn -q` 仍可能在首次下载依赖时打印输出，提前编译可保持 `stdout` 100% 纯净的 JSON-RPC 2.0 帧）：
 
 ```sh
-# 任选一条，进入交互式流式对话（自动探测 .agent/mcp.json 与 .agent/hooks.json）
-mvn -q compile exec:java -Dexec.args="--local chat"
-mvn -q compile exec:java -Dexec.args="--local responses"
-mvn -q compile exec:java -Dexec.args="--local anthropic"
-
-# 显式指定 MCP 配置、并发上限与事件追踪
-mvn -q compile exec:java -Dexec.args="--local chat --mcp-config .agent/mcp.json --max-concurrency 4 --trace-events"
-
-# 查看完整帮助信息
-mvn -q compile exec:java -Dexec.args="--help"
+cd java-agent
+mise exec -- mvn -q test-compile
 ```
 
-## MCP 配置示例（`.agent/mcp.json`）
+### 2. 直接通过命令行启动 ACP Server（stdin/stdout NDJSON 联调）
 
-在工作目录放置 `.agent/mcp.json`（或通过 `--mcp-config <file>` 指定）即可接入任意符合 stdio JSON-RPC 2.0 规范的外部 MCP Server：
+```sh
+# 对接本机 Splash 服务（http://127.0.0.1:18354/v1，模型 local/qwen4）
+mise exec -- mvn -q exec:java -Dexec.args="--acp --local chat --workspace /path/to/project"
+
+# 开启 stderr 实时事件追踪与审计日志（不影响 stdout JSON-RPC 流）
+mise exec -- mvn -q exec:java -Dexec.args="--acp --local chat --trace-events --audit-log /tmp/acp-audit.jsonl"
+
+# 单行管道快速烟雾测试（initialize 握手）
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n' \
+  | mise exec -- mvn -q exec:java -Dexec.args="--acp --local chat"
+```
+
+### 3. 接入 Zed（`~/.config/zed/settings.json`）
+
+在 Zed 的 `agent_servers` 中将 `java-agent` 注册为自定义 ACP Agent：
 
 ```json
 {
-  "mcpServers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+  "agent_servers": {
+    "Java Coding Agent": {
+      "type": "custom",
+      "command": "mvn",
+      "args": [
+        "-q",
+        "-f",
+        "/abs/path/to/mini-agent/java-agent/pom.xml",
+        "exec:java",
+        "-Dexec.args=--acp --local chat"
+      ],
       "env": {
-        "NODE_ENV": "production"
-      },
-      "timeout_seconds": 15
+        "LOCAL_BASE_URL": "http://127.0.0.1:18354/v1",
+        "LOCAL_MODEL": "local/qwen4"
+      }
     }
   }
 }
 ```
 
-接入后的工具会自动命名为 `mcp__<serverName>__<toolName>`：
-- 当远端工具声明 `annotations.readOnlyHint = true` 时，本地风险级别为 `ToolRisk.READ_ONLY`；
-- 否则默认为 `ToolRisk.EXEC`，执行前必须经过 `before_tool` Hook 与 `ToolApprover` 审批，执行后输出同样会经过 `secret-redactor` 等 `after_tool` Hook 并写入事件总线与 JSONL 审计日志。
+### 4. 接入 T3 Code 或通用 ACP Client 配置
 
-## SubAgent 与并发调度架构
+任意支持标准 ACP v1 stdio 传输的客户端（如 T3 Code 自定义 ACP Agent 配置），只需配置启动命令指向 `--acp`：
 
-- **上下文隔离**：每个子代理都拥有全新 `history` 与按角色定制的系统提示（`research` / `reviewer` / `implementer`），避免大量调研中间步骤污染父代理上下文窗口。
-- **双层安全边界**：
-  - **递归深度守卫**：子代理工具清单显式排除 `delegate_task` 与 `run_parallel_tasks`，防止无限递归派生。
-  - **最小权限默认只读**：`allow_write` 默认为 `false`（仅 `runtime_version`、`list_files`、`read_file`）；显式开启 `allow_write=true` 时，子代理共享父级 `HookRegistry`（`safety-guard` / `secret-redactor`）与 `ToolApprover`（默认 fail-closed）。
-- **虚拟线程有界并发**：`TaskScheduler` 使用 `Executors.newVirtualThreadPerTaskExecutor()` + `Semaphore(maxConcurrency)`（默认 3，上限 5，单批最多 8 项任务）并发调度子代理；结果按输入顺序稳定返回，单任务异常自动隔离，子代理 Token 消耗线程安全地 Roll-up 回父级 `/usage`。
+```json
+{
+  "name": "java-agent",
+  "transport": "stdio",
+  "command": "mvn",
+  "args": [
+    "-q",
+    "-f",
+    "/abs/path/to/mini-agent/java-agent/pom.xml",
+    "exec:java",
+    "-Dexec.args=--acp --local chat --max-concurrency 3"
+  ],
+  "env": {
+    "LOCAL_BASE_URL": "http://127.0.0.1:18354/v1",
+    "LOCAL_MODEL": "local/qwen4"
+  }
+}
+```
 
-## CLI 参数与 REPL 命令
+> 若希望使用云端 Anthropic / OpenAI 模型而非本地 `--local`，移除 `--local chat` 并在 `env` 中配置 `AGENT_PROTOCOL`（`anthropic` / `chat` / `responses`）以及对应的 `ANTHROPIC_API_KEY` + `ANTHROPIC_MODEL` 或 `OPENAI_API_KEY` + `OPENAI_MODEL` 即可。
 
-### 新增 Stage 6 CLI 参数（兼容全部 Stage 4–5 参数）
+## CLI 参数一览
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
-| `--mcp-config <file>` | 显式加载 MCP 配置文件（未指定时自动探测 `<workspaceRoot>/.agent/mcp.json`） | 自动探测 `.agent/mcp.json` |
-| `--max-concurrency <n>` | 子代理并发调度上限（`1~5`） | `3` |
-| `-h`, `--help` | 打印完整 CLI 参数与 REPL 命令说明 | - |
-| `--hooks <file>` | 显式加载外部 Shell Hook 配置文件（未指定时自动探测 `<workspaceRoot>/.agent/hooks.json`） | 自动探测 `.agent/hooks.json` |
-| `--trace-events` | 启用内置 `console-tracer` 插件，将实时生命周期事件输出到 `stderr` | `false` |
-| `--no-default-plugins` | 禁用默认内置的 `safety-guard` 与 `secret-redactor` 插件 | `false` |
-| `--session <id>` / `--session-dir <dir>` / `--resume` / `--max-context-tokens <n>` | 会话持久化与上下文预算控制 | 见 Stage 4 |
-
-### REPL 交互命令
-
-- `/mcp`：查看已连接的 MCP Server 状态（版本号、连接状态、工具数量、错误信息）以及所有已注册的 `mcp__<server>__<tool>` 工具列表。
-- `/tasks [n]`：查看近期通过 `delegate_task` 与 `run_parallel_tasks` 执行的子代理任务历史（角色、只读/读写模式、成败状态、Token 消耗与耗时）。
-- `/plugins`：查看已加载插件（含 `subagent-orchestrator`）、已注册工具（含 MCP 与子代理工具）、Hook 与事件监听器统计。
-- `/events [n]`：打印最近记录的生命周期事件时间线（含 `subagent_start` / `subagent_end`）。
-- `/usage`：打印当前会话 ID、累计请求数/Token/耗时（已汇总子代理 Token Roll-up）与上下文预算估算。
-- `/compact` / `/sessions` / `/save` / `/load <id>` / `/reset` / `/exit`：上下文压缩、会话持久化管理与退出（退出时自动关闭全部 MCP 子进程）。
+| `--acp` | 启动标准 ACP v1 stdio JSON-RPC 2.0 服务端（状态与事件追踪仅输出到 `stderr`） | `false` |
+| `--local` | 连接本地兼容模型服务（默认 Splash `http://127.0.0.1:18354/v1`，模型 `local/qwen4`） | `false` |
+| `--base-url <url>` / `--model <name>` | 自定义模型端点与模型名（优先级高于环境变量） | 见 Splash 说明 |
+| `--workspace <dir>` | 指定默认工作目录沙箱（ACP 会话未传 `cwd` 时回退此目录） | `.` |
+| `--auto-approve` | 自动放行非只读工具与 MCP 工具（`safety-guard` Hook 仍生效；ACP 模式下跳过 `session/request_permission`） | `false` |
+| `--session <id>` / `--session-dir <dir>` / `--resume` / `--max-context-tokens <n>` | 会话持久化与上下文预算控制 | `.agent/sessions` / `32000` |
+| `--hooks <file>` / `--trace-events` / `--no-default-plugins` | Shell Hook、实时事件追踪与默认安全插件开关 | 自动探测 `.agent/hooks.json` |
+| `--mcp-config <file>` / `--max-concurrency <n>` | MCP 配置与子代理并发上限（`1~5`） | 自动探测 `.agent/mcp.json` / `3` |
+| `--audit-log <file>` / `--timeout <seconds>` / `--max-retries <n>` / `-h, --help` | JSONL 审计、SDK 超时重试与帮助 | `120s` / `3` |
 
 ## 测试
 
 ```sh
-mvn test                         # 单元测试 + 本机回环 HTTP / 真实 stdio MCP 集成测试，无需 API Key
-mvn -q compile exec:java         # Stage 6 离线演示（真实 MCP stdio + 并发 SubAgent + Hook + 事件时间线）
-mvn test -Dsplash=true           # 额外运行三种协议的真实本地模型集成测试（支持 LOCAL_BASE_URL / LOCAL_MODEL）
+mise exec -- mvn test                         # 全部单元 + 集成 + ACP 双向回环测试（无需 API Key）
+mise exec -- mvn -q compile exec:java         # Stage 7 离线演示（Stage 6 演练 + Stage 7 ACP 回环）
+mise exec -- mvn test -Dsplash=true           # 额外运行三种协议的真实本地模型集成测试
 ```
 
 测试类说明：
-- `McpClientTest`：验证真实 stdio JSON-RPC 2.0 握手（`initialize` → `tools/list` → `tools/call`）、`.agent/mcp.json` 加载、`readOnlyHint` 风险分类、`isError` 与超时保护、`close()` 进程清理、MCP 工具经过 `SecretRedactorPlugin` / `ToolApprover` / `EventBus` / `JsonlAuditLogger` 以及三大 SDK 协议对任意嵌套 MCP 与 `run_parallel_tasks` JSON Schema 的完整序列化。
-- `SubAgentSchedulerTest`：验证 `delegate_task` 上下文隔离、默认只读阻止 `write_file`、`allow_write=true` 继承父审批与 `SafetyGuardPlugin`、递归深度守卫、Token 汇总到父级 `SessionUsage`、`subagent_start` / `subagent_end` 事件、`TaskScheduler` 并发峰值严格受控（`<= maxConcurrency`）、结果保序、兄弟任务故障隔离、`/tasks` 历史记录以及 `--mcp-config` / `--max-concurrency` / `--help` 参数解析。
-- `EventBusAndHooksTest`、`PluginTest`、`SessionStoreTest`、`ContextCompactorTest`、`LocalConfigTest`、`SdkClientsIntegrationTest`、`ObservabilityTest`、`ToolsTest`、`ApprovalTest`、`AgentLoopTest`：全部 Stage 1–5 核心回归测试。
+- **`AcpServerTest`**（Stage 7 新增）：全面验证 `initialize` 能力协商、`session/new` → `session/prompt`（嵌入式 `resource` 上下文 + 流式 `agent_message_chunk` + `tool_call` + `tool_call_update`）、双向 `session/request_permission`（`allow_once` / `allow_always` / `reject_once` / `cancelled` / 未知 `optionId` fail-closed）、跨全新 `AcpServer` 实例的 `session/list` 与 `session/load` 历史回放与续聊、`session/cancel` 中断审批并回滚未提交会话状态、`max_turn_requests`、`session/close`、标准 JSON-RPC 错误码（`-32700` / `-32601` / `-32602`）以及 `--acp` CLI 参数解析。
+- **`McpClientTest` / `SubAgentSchedulerTest`**：Stage 6 真实 stdio MCP 集成、三协议嵌套 Schema 透传、SubAgent 隔离与有界并发调度回归测试。
+- **`EventBusAndHooksTest` / `PluginTest` / `SessionStoreTest` / `ContextCompactorTest` / `LocalConfigTest` / `SdkClientsIntegrationTest` / `ObservabilityTest` / `ToolsTest` / `ApprovalTest` / `AgentLoopTest`**：Stage 1–5 全部回归测试。

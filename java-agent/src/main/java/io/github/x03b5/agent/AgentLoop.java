@@ -1,6 +1,7 @@
 package io.github.x03b5.agent;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.github.x03b5.agent.Message.*;
 import io.github.x03b5.agent.events.AgentEvent;
 import io.github.x03b5.agent.events.EventBus;
@@ -19,10 +20,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 public class AgentLoop {
     static final int MAX_STEPS = 12;
+    private static final int TOOL_OUTPUT_PREVIEW_LIMIT = 2000;
     private final LlmClient client;
     private final PluginManager pluginManager;
     private final ToolApprover approver;
@@ -91,11 +94,26 @@ public class AgentLoop {
 
     SessionUsage run(List<Message> messages, Consumer<String> onText, SessionUsage initialUsage, String sessionId)
             throws IOException, InterruptedException {
+        return run(messages, onText, initialUsage, sessionId, () -> false);
+    }
+
+    SessionUsage run(
+            List<Message> messages,
+            Consumer<String> onText,
+            SessionUsage initialUsage,
+            String sessionId,
+            BooleanSupplier isCancelled) throws IOException, InterruptedException {
         SessionUsage usage = initialUsage == null ? SessionUsage.ZERO : initialUsage;
         String safeSessionId = sessionId == null ? "" : sessionId;
+        BooleanSupplier cancelCheck = isCancelled == null ? () -> false : isCancelled;
         EventBus eventBus = pluginManager.eventBus();
+        Consumer<String> effectiveOnText = onText == null ? null : delta -> {
+            checkCancelled(cancelCheck);
+            onText.accept(delta);
+        };
 
         for (int step = 1; step <= maxSteps; step++) {
+            checkCancelled(cancelCheck);
             // 1. 每步动态读取最新工具清单（自动涵盖插件注册的工具），保留模型原始决策。
             List<AgentTool> currentTools = pluginManager.tools();
             var snapshot = List.copyOf(messages);
@@ -103,12 +121,13 @@ public class AgentLoop {
             Map<String, Object> reqData = new LinkedHashMap<>();
             reqData.put("messageCount", snapshot.size());
             reqData.put("toolCount", currentTools.size());
-            reqData.put("stream", onText != null);
+            reqData.put("stream", effectiveOnText != null);
             eventBus.emit(AgentEvent.of(AgentEvent.LLM_REQUEST, safeSessionId, step, reqData));
 
             long startNanos = System.nanoTime();
-            AssistantMessage reply = onText == null ? client.chat(snapshot, currentTools)
-                    : client.stream(snapshot, currentTools, onText);
+            AssistantMessage reply = effectiveOnText == null ? client.chat(snapshot, currentTools)
+                    : client.stream(snapshot, currentTools, effectiveOnText);
+            checkCancelled(cancelCheck);
             long measuredMs = (System.nanoTime() - startNanos) / 1_000_000;
             long durationMs = reply.durationMs() > 0 ? reply.durationMs() : measuredMs;
             usage = usage.record(reply.usage(), durationMs);
@@ -127,17 +146,24 @@ public class AgentLoop {
                 return usage;
             }
             if (step == maxSteps) {
-                throw new IllegalStateException("达到模型调用上限 " + maxSteps + "，停止执行");
+                throw new MaxStepsExceededException(maxSteps);
             }
 
             // 3. 按调用顺序经过 BeforeHook → 审批 → 工具执行 → AfterHook 并记录审计与事件。
             List<ToolResult> results = new ArrayList<>();
             for (ToolCall call : reply.toolCalls()) {
-                results.add(execute(call, step, safeSessionId, currentTools));
+                checkCancelled(cancelCheck);
+                results.add(execute(call, step, safeSessionId, currentTools, cancelCheck));
             }
             messages.add(new ToolResults(results));
         }
         return usage;
+    }
+
+    static void checkCancelled(BooleanSupplier isCancelled) {
+        if ((isCancelled != null && isCancelled.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+            throw new TurnCancelledException("当前轮次已取消");
+        }
     }
 
     void clearSessionApprovals() {
@@ -156,7 +182,9 @@ public class AgentLoop {
         return pluginManager;
     }
 
-    private ToolResult execute(ToolCall call, int step, String sessionId, List<AgentTool> currentTools) {
+    private ToolResult execute(
+            ToolCall call, int step, String sessionId, List<AgentTool> currentTools, BooleanSupplier cancelCheck) {
+        checkCancelled(cancelCheck);
         EventBus eventBus = pluginManager.eventBus();
         HookRegistry hookRegistry = pluginManager.hookRegistry();
 
@@ -169,29 +197,33 @@ public class AgentLoop {
         }
 
         if (matched == null) {
-            emitToolBefore(eventBus, sessionId, step, call.name(), call.id(), "UNKNOWN");
+            String errMsg = "未知工具：" + call.name();
+            emitToolBefore(eventBus, sessionId, step, call.name(), call.id(), "UNKNOWN", call.name(), call.input());
             auditLogger.log(new AuditEvent(
                     Instant.now().toString(), call.name(), ToolRisk.READ_ONLY,
-                    ApprovalDecision.DENY, 0, true, "未知工具：" + call.name()));
-            emitToolAfter(eventBus, sessionId, step, call.name(), call.id(), "UNKNOWN", true, 0, "UNKNOWN_TOOL", null);
-            return new ToolResult(call.id(), "未知工具：" + call.name(), true);
+                    ApprovalDecision.DENY, 0, true, errMsg));
+            emitToolAfter(eventBus, sessionId, step, call.name(), call.id(), "UNKNOWN", true, 0, "UNKNOWN_TOOL", null, errMsg);
+            return new ToolResult(call.id(), errMsg, true);
         }
 
         // 1. 发布 tool_before 生命周期事件
-        emitToolBefore(eventBus, sessionId, step, matched.name(), call.id(), matched.risk().name());
+        String initialSummary = matched.approvalSummary(call.input());
+        emitToolBefore(eventBus, sessionId, step, matched.name(), call.id(), matched.risk().name(), initialSummary, call.input());
 
         // 2. 依次运行 beforeTool Hook（支持改写输入或直接拦截）
         HookRegistry.BeforeResult before = hookRegistry.runBeforeTool(
                 new ToolHookContext(sessionId, step, matched.name(), matched.risk(), call.input()));
+        checkCancelled(cancelCheck);
         if (before.blocked()) {
             String reason = before.reason();
             String summary = matched.approvalSummary(before.effectiveInput());
+            String blockedMsg = "Hook 拦截了本次工具调用（" + call.name() + "）：" + reason;
             auditLogger.log(new AuditEvent(
                     Instant.now().toString(), matched.name(), matched.risk(),
                     ApprovalDecision.BLOCKED_BY_HOOK, 0, true, "Hook 拦截：" + reason + " | " + summary));
             emitToolAfter(eventBus, sessionId, step, matched.name(), call.id(),
-                    matched.risk().name(), true, 0, "blocked_by_hook", reason);
-            return new ToolResult(call.id(), "Hook 拦截了本次工具调用（" + call.name() + "）：" + reason, true);
+                    matched.risk().name(), true, 0, "blocked_by_hook", reason, blockedMsg);
+            return new ToolResult(call.id(), blockedMsg, true);
         }
 
         // 3. 权限审批
@@ -203,16 +235,19 @@ public class AgentLoop {
         } else if (sessionApproved.contains(matched.name())) {
             decision = ApprovalDecision.ALLOW_SESSION;
         } else {
-            var request = new ApprovalRequest(matched.name(), matched.risk(), summary, effectiveInput);
+            checkCancelled(cancelCheck);
+            var request = new ApprovalRequest(matched.name(), matched.risk(), summary, effectiveInput, call.id());
             ApprovalDecision answer = approver.approve(request);
+            checkCancelled(cancelCheck);
             decision = answer == null ? ApprovalDecision.DENY : answer;
             if (decision == ApprovalDecision.DENY) {
+                String deniedMsg = "用户拒绝了本次工具调用（" + call.name() + "）";
                 auditLogger.log(new AuditEvent(
                         Instant.now().toString(), matched.name(), matched.risk(),
                         ApprovalDecision.DENY, 0, true, summary));
                 emitToolAfter(eventBus, sessionId, step, matched.name(), call.id(),
-                        matched.risk().name(), true, 0, ApprovalDecision.DENY.name(), null);
-                return new ToolResult(call.id(), "用户拒绝了本次工具调用（" + call.name() + "）", true);
+                        matched.risk().name(), true, 0, ApprovalDecision.DENY.name(), null, deniedMsg);
+                return new ToolResult(call.id(), deniedMsg, true);
             }
             if (decision == ApprovalDecision.ALLOW_SESSION) {
                 sessionApproved.add(matched.name());
@@ -220,6 +255,7 @@ public class AgentLoop {
         }
 
         // 4. 执行工具并记录审计日志
+        checkCancelled(cancelCheck);
         long startNanos = System.nanoTime();
         String rawOutput;
         boolean isError;
@@ -232,6 +268,7 @@ public class AgentLoop {
             isError = true;
             errorMessage = e.getMessage();
         }
+        checkCancelled(cancelCheck);
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
         auditLogger.log(new AuditEvent(
                 Instant.now().toString(),
@@ -248,17 +285,28 @@ public class AgentLoop {
 
         // 6. 发布 tool_after 生命周期事件
         emitToolAfter(eventBus, sessionId, step, matched.name(), call.id(),
-                matched.risk().name(), isError, elapsedMs, decision.name(), null);
+                matched.risk().name(), isError, elapsedMs, decision.name(), null, finalOutput);
 
         return new ToolResult(call.id(), finalOutput, isError);
     }
 
     private static void emitToolBefore(
-            EventBus eventBus, String sessionId, int step, String toolName, String toolUseId, String risk) {
+            EventBus eventBus,
+            String sessionId,
+            int step,
+            String toolName,
+            String toolUseId,
+            String risk,
+            String summary,
+            JsonNode input) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("tool", toolName);
         data.put("toolUseId", toolUseId);
         data.put("risk", risk);
+        if (summary != null && !summary.isBlank()) {
+            data.put("summary", summary);
+        }
+        data.put("input", input == null ? JsonNodeFactory.instance.objectNode() : input.deepCopy());
         eventBus.emit(AgentEvent.of(AgentEvent.TOOL_BEFORE, sessionId, step, data));
     }
 
@@ -272,7 +320,8 @@ public class AgentLoop {
             boolean error,
             long durationMs,
             String decision,
-            String reason) {
+            String reason,
+            String output) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("tool", toolName);
         data.put("toolUseId", toolUseId);
@@ -283,6 +332,16 @@ public class AgentLoop {
         if (reason != null && !reason.isBlank()) {
             data.put("reason", reason);
         }
+        if (output != null) {
+            data.put("outputPreview", truncatePreview(output, TOOL_OUTPUT_PREVIEW_LIMIT));
+        }
         eventBus.emit(AgentEvent.of(AgentEvent.TOOL_AFTER, sessionId, step, data));
+    }
+
+    private static String truncatePreview(String text, int limit) {
+        if (text.length() <= limit) {
+            return text;
+        }
+        return text.substring(0, limit) + "... [truncated]";
     }
 }

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 // 一个 Agent 实例对应一个串行、内存中的对话，可选绑定 SessionStore、ContextCompactor 与 PluginManager/EventBus/HookRegistry。
@@ -137,14 +138,21 @@ public class Agent {
     }
 
     public List<Message> send(String input) throws IOException, InterruptedException {
-        return send(input, null);
+        return send(input, null, () -> false);
     }
 
     // 传入 onText 时使用流式请求，每收到一段可见文本就回调一次。
     public List<Message> send(String input, Consumer<String> onText) throws IOException, InterruptedException {
+        return send(input, onText, () -> false);
+    }
+
+    // 支持流式回调与协作式取消：一旦 isCancelled 返回 true 或当前线程被中断，立即中止并回滚未提交状态。
+    public List<Message> send(String input, Consumer<String> onText, BooleanSupplier isCancelled)
+            throws IOException, InterruptedException {
         if (input == null || input.isBlank()) {
             throw new IllegalArgumentException("请输入问题");
         }
+        BooleanSupplier cancelCheck = isCancelled == null ? () -> false : isCancelled;
         // 整轮成功才提交，避免中断后下一次请求带上孤立的工具调用或半截回答，也不污染磁盘会话文件。
         List<Message> pending = new ArrayList<>(history);
         pending.add(new Message.UserMessage(input));
@@ -161,8 +169,10 @@ public class Agent {
         eventBus.emit(AgentEvent.of(AgentEvent.TURN_START, sessionId, 0, startData));
 
         try {
+            AgentLoop.checkCancelled(cancelCheck);
             if (compactor.shouldAutoCompact(pending)) {
                 ContextCompactor.CompactionOutcome outcome = compactor.compact(pending, client);
+                AgentLoop.checkCancelled(cancelCheck);
                 if (outcome.result().compacted()) {
                     pending = new ArrayList<>(outcome.messages());
                     pendingCompactions++;
@@ -173,7 +183,8 @@ public class Agent {
                 }
             }
 
-            SessionUsage updatedUsage = loop.run(pending, onText, pendingUsage, sessionId);
+            SessionUsage updatedUsage = loop.run(pending, onText, pendingUsage, sessionId, cancelCheck);
+            AgentLoop.checkCancelled(cancelCheck);
             List<Message> committedHistory = List.copyOf(pending);
             SessionUsage committedUsage;
             synchronized (usageLock) {
@@ -195,7 +206,28 @@ public class Agent {
             endData.put("compactions", pendingCompactions);
             eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
             return history;
-        } catch (IOException | InterruptedException | RuntimeException e) {
+        } catch (TurnCancelledException e) {
+            Map<String, Object> endData = new LinkedHashMap<>();
+            endData.put("error", false);
+            endData.put("cancelled", true);
+            endData.put("errorMessage", e.getMessage());
+            eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
+            throw e;
+        } catch (InterruptedException e) {
+            if (cancelCheck.getAsBoolean()) {
+                Map<String, Object> endData = new LinkedHashMap<>();
+                endData.put("error", false);
+                endData.put("cancelled", true);
+                endData.put("errorMessage", "当前轮次已取消");
+                eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
+                throw new TurnCancelledException("当前轮次已取消", e);
+            }
+            Map<String, Object> endData = new LinkedHashMap<>();
+            endData.put("error", true);
+            endData.put("errorMessage", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            eventBus.emit(AgentEvent.of(AgentEvent.TURN_END, sessionId, 0, endData));
+            throw e;
+        } catch (IOException | RuntimeException e) {
             Map<String, Object> endData = new LinkedHashMap<>();
             endData.put("error", true);
             endData.put("errorMessage", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());

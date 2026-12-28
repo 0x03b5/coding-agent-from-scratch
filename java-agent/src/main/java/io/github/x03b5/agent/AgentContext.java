@@ -1,9 +1,15 @@
 package io.github.x03b5.agent;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.x03b5.agent.Message.*;
+import io.github.x03b5.agent.acp.AcpServer;
+import io.github.x03b5.agent.acp.AcpServerConfig;
+import io.github.x03b5.agent.acp.AcpSessionFactory;
+import io.github.x03b5.agent.acp.AcpSessionRuntime;
 import io.github.x03b5.agent.events.AgentEvent;
 import io.github.x03b5.agent.events.EventBus;
 import io.github.x03b5.agent.hooks.HookRegistry;
@@ -21,7 +27,13 @@ import io.github.x03b5.agent.subagent.TaskScheduler;
 import io.github.x03b5.agent.tools.AgentTool;
 import io.github.x03b5.agent.tools.DefaultTools;
 import io.github.x03b5.agent.tools.Workspace;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.io.PrintWriter;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -33,6 +45,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 public class AgentContext {
     static final String DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:18354/v1";
@@ -49,6 +62,7 @@ public class AgentContext {
 
     record CliOptions(
             boolean help,
+            boolean acp,
             boolean stream,
             boolean local,
             boolean interactive,
@@ -85,6 +99,10 @@ public class AgentContext {
 
         String protocol = options.local() ? (positional.isEmpty() ? "chat" : positional.removeFirst())
                 : System.getenv().getOrDefault("AGENT_PROTOCOL", "anthropic");
+        if (options.acp()) {
+            runAcpServer(options, protocol);
+            return;
+        }
         Workspace workspace = new Workspace(options.workspacePath());
         List<AgentTool> baseTools = DefaultTools.create(workspace);
         var eventBus = new EventBus();
@@ -336,14 +354,15 @@ public class AgentContext {
 
     static void printHelp() {
         IO.println("""
-                Java Coding Agent (stage-6-mcp-subagent)
+                Java Coding Agent (stage-7-acp-server)
 
                 用法：
-                  mvn -q compile exec:java                              # 运行 Stage 6 离线演示（无需 API Key）
+                  mvn -q compile exec:java                              # 运行 Stage 7 离线演示（Stage 6 能力 + ACP 回环演练，无需 API Key）
                   mvn -q compile exec:java -Dexec.args="[选项] [协议] [问题]"
 
                 核心选项：
                   -h, --help                     打印本帮助信息
+                  --acp                          启动标准 ACP v1 stdio JSON-RPC 2.0 服务端（供 T3 Code / Zed 等客户端接入）
                   --local                        连接本地兼容模型服务（默认 Splash http://127.0.0.1:18354/v1，模型 local/qwen4）
                   --base-url <url>               自定义接口地址（优先级高于环境变量）
                   --model <name>                 自定义模型名称（优先级高于环境变量）
@@ -370,6 +389,7 @@ public class AgentContext {
 
     static CliOptions parseArgs(String[] args) {
         boolean help = false;
+        boolean acp = false;
         boolean stream = true;
         boolean local = false;
         boolean interactive = false;
@@ -395,6 +415,7 @@ public class AgentContext {
             String arg = args[i];
             switch (arg) {
                 case "-h", "--help" -> help = true;
+                case "--acp" -> acp = true;
                 case "--no-stream" -> stream = false;
                 case "--local" -> local = true;
                 case "--interactive" -> interactive = true;
@@ -450,6 +471,7 @@ public class AgentContext {
         }
         return new CliOptions(
                 help,
+                acp,
                 stream,
                 local,
                 interactive,
@@ -646,22 +668,111 @@ public class AgentContext {
         return value;
     }
 
+    private static void runAcpServer(CliOptions options, String protocol) throws IOException {
+        Workspace defaultWorkspace = new Workspace(options.workspacePath());
+        AuditLogger auditLogger = options.auditLogPath() == null
+                ? AuditLogger.NOOP
+                : new JsonlAuditLogger(options.auditLogPath());
+
+        LlmClient client;
+        String resolvedModel;
+        String endpointSummary;
+        if (options.local()) {
+            LocalConfig localConfig = resolveLocalConfig(options.baseUrl(), options.model(), System.getenv());
+            client = localClient(protocol, localConfig, options.timeout(), options.maxRetries());
+            resolvedModel = localConfig.model();
+            endpointSummary = localConfig.baseUrl() + " (" + localConfig.model() + ")";
+        } else {
+            RemoteConfig remoteConfig = resolveRemoteConfig(protocol, options.baseUrl(), options.model(), System.getenv());
+            client = createClient(protocol, remoteConfig.baseUrl(), remoteConfig.apiKey(), remoteConfig.model(),
+                    options.timeout(), options.maxRetries());
+            resolvedModel = remoteConfig.model();
+            endpointSummary = remoteConfig.baseUrl() + " (" + remoteConfig.model() + ")";
+        }
+
+        AcpSessionFactory factory = (sessionId, cwd, clientMcpServers, approver, sessionStore) -> {
+            Workspace sessionWorkspace = new Workspace(cwd);
+            var eventBus = new EventBus();
+            var hookRegistry = new HookRegistry();
+            var pluginManager = new PluginManager(DefaultTools.create(sessionWorkspace), eventBus, hookRegistry);
+
+            if (!options.noDefaultPlugins()) {
+                pluginManager.register(new SafetyGuardPlugin());
+                pluginManager.register(new SecretRedactorPlugin());
+            }
+            if (options.traceEvents()) {
+                pluginManager.register(new ConsoleTracerPlugin(System.err));
+            }
+
+            if (options.hooksPath() != null) {
+                ShellHookLoader.load(options.hooksPath(), sessionWorkspace.root(), hookRegistry);
+            } else {
+                ShellHookLoader.loadDefaultIfPresent(sessionWorkspace.root(), hookRegistry);
+            }
+
+            var subAgentRunner = new SubAgentRunner(
+                    client, sessionWorkspace, approver, auditLogger, eventBus, hookRegistry);
+            var taskScheduler = new TaskScheduler(subAgentRunner, options.maxConcurrency());
+            pluginManager.register(new SubAgentPlugin(taskScheduler));
+
+            var mcpManager = new McpManager();
+            try {
+                Optional<McpConfigLoader.LoadResult> workspaceMcp = options.mcpConfigPath() != null
+                        ? Optional.of(McpConfigLoader.load(options.mcpConfigPath()))
+                        : McpConfigLoader.loadDefaultIfPresent(sessionWorkspace.root());
+                if (workspaceMcp.isPresent()) {
+                    mcpManager.connectAll(workspaceMcp.get().servers(), sessionWorkspace.root(), pluginManager);
+                }
+                if (clientMcpServers != null && !clientMcpServers.isEmpty()) {
+                    mcpManager.connectAll(clientMcpServers, sessionWorkspace.root(), pluginManager);
+                }
+            } catch (IOException | RuntimeException e) {
+                mcpManager.close();
+                throw e;
+            }
+
+            var compactor = new ContextCompactor(options.maxContextTokens());
+            var agent = new Agent(
+                    client, pluginManager, approver, auditLogger,
+                    compactor, sessionStore, sessionId, protocol, resolvedModel);
+            subAgentRunner.setUsageCallback(agent::recordExternalUsage);
+            subAgentRunner.setParentSessionIdSupplier(agent::sessionId);
+            return new AcpSessionRuntime(agent, sessionWorkspace.root(), mcpManager);
+        };
+
+        // ACP 模式下所有状态与诊断信息严格输出到 stderr，绝不污染 stdout JSON-RPC 协议流。
+        System.err.println("[acp] Java Coding Agent ACP v1 server started | protocol=" + protocol
+                + " | endpoint=" + endpointSummary
+                + " | defaultWorkspace=" + defaultWorkspace.root()
+                + " | autoApprove=" + options.autoApprove());
+
+        var acpConfig = new AcpServerConfig(
+                defaultWorkspace.root(),
+                options.sessionDir(),
+                options.autoApprove());
+        var server = new AcpServer(System.in, System.out, acpConfig, factory);
+        server.run();
+    }
+
     /**
-     * 离线演示（stage-6-mcp-subagent）：在临时目录内完整演练
-     * 真实 stdio MCP Server 握手与工具调用（mcp__demo__word_count）→
-     * secret-redactor 脱敏 + safety-guard 拦截 rm -rf / →
-     * run_parallel_tasks 有界并发调度 2 个只读子代理并汇总 Token 到父级 /usage →
-     * 输出 /mcp、/tasks、/plugins、/usage 与含 subagent_start/subagent_end 的事件时间线，最后自动关闭 MCP 进程。
+     * 离线演示（stage-7-acp-server）：
+     * <ol>
+     *   <li>完整保留 Stage 6 演示：真实 stdio MCP Server + safety-guard / secret-redactor + 虚拟线程并发子代理 + 事件时间线与审计日志；</li>
+     *   <li>新增 Stage 7 ACP v1 回环演示：通过内存管道连接真实 {@link AcpServer}，完整演练
+     *       {@code initialize} → {@code session/new} → {@code session/prompt}（流式 {@code agent_message_chunk} +
+     *       {@code tool_call} + 双向 {@code session/request_permission} + {@code tool_call_update}）→
+     *       {@code session/list} → {@code session/load}（回放历史）→ {@code session/close}。</li>
+     * </ol>
      */
     private static void runOfflineDemo() throws IOException, InterruptedException {
-        Path tempDir = Files.createTempDirectory("java-agent-stage-6-demo-");
+        Path tempDir = Files.createTempDirectory("java-agent-stage-7-demo-");
         try {
             Files.writeString(tempDir.resolve("README.txt"),
-                    "Hello from stage-6-mcp-subagent demo!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n",
+                    "Hello from stage-7-acp-server demo!\nDEMO_API_KEY=sk-demo-9876543210abcdef\n",
                     StandardCharsets.UTF_8);
             Files.createDirectories(tempDir.resolve("src"));
             Files.writeString(tempDir.resolve("src/App.java"),
-                    "public class App {\n    public static void main(String[] args) {\n        System.out.println(\"stage-6 ready\");\n    }\n}\n",
+                    "public class App {\n    public static void main(String[] args) {\n        System.out.println(\"stage-7 ready\");\n    }\n}\n",
                     StandardCharsets.UTF_8);
 
             Path auditFile = tempDir.resolve("audit.jsonl");
@@ -692,7 +803,7 @@ public class AgentContext {
             var taskScheduler = new TaskScheduler(subAgentRunner, 2);
             pluginManager.register(new SubAgentPlugin(taskScheduler));
 
-            IO.println("离线演示（stage-6-mcp-subagent）：模型回复为脚本模拟，MCP stdio 进程通信、虚拟线程子代理并发调度、事件总线、插件、Hook、审批与审计均为真实执行，无需 API Key。");
+            IO.println("离线演示（stage-7-acp-server）：前半部分保留 Stage 6 真实 MCP + SubAgent 演练，后半部分通过内存管道运行真实 ACP v1 双向 JSON-RPC 2.0 服务端回环演示，无需 API Key。");
             IO.println("临时工作目录：" + workspace.root());
 
             try (var mcpManager = new McpManager()) {
@@ -739,9 +850,169 @@ public class AgentContext {
                 IO.println("\n[阶段 G] JSONL 审计日志（" + Files.readAllLines(auditFile).size() + " 条）：");
                 Files.readAllLines(auditFile).forEach(line -> IO.println("    " + line));
             }
-            IO.println("\n[清理完成] MCP 子进程已安全关闭，临时工作目录即将清理。");
+
+            // Stage 7 新增：真实 AcpServer 内存管道回环演练
+            runAcpLoopbackDemo(tempDir);
+
+            IO.println("\n[清理完成] MCP 子进程与 ACP 回环服务端已安全关闭，临时工作目录即将清理。");
         } finally {
             deleteRecursively(tempDir);
+        }
+    }
+
+    private static void runAcpLoopbackDemo(Path demoWorkspace) throws IOException, InterruptedException {
+        IO.println("\n================ [阶段 H] Stage 7 ACP v1 双向 stdio JSON-RPC 2.0 回环演示 ================");
+        ObjectMapper json = new ObjectMapper();
+        Path acpSessionDir = demoWorkspace.resolve(".agent/acp-demo-sessions");
+
+        LlmClient acpDemoLlm = new LlmClient() {
+            @Override
+            public AssistantMessage chat(List<Message> messages, List<AgentTool> tools) {
+                long toolTurns = messages.stream().filter(m -> m instanceof ToolResults).count();
+                if (toolTurns == 0) {
+                    return new AssistantMessage("正在读取 README.txt 并生成 ACP 演练报告。", List.of(
+                            new ToolCall("acp-c1", "read_file", JsonNodeFactory.instance.objectNode().put("path", "README.txt")),
+                            new ToolCall("acp-c2", "write_file", JsonNodeFactory.instance.objectNode()
+                                    .put("path", "acp-report.txt")
+                                    .put("content", "ACP v1 loopback verified!\n"))),
+                            null, Usage.of(90, 30), 10);
+                }
+                return new AssistantMessage("已完成 README.txt 读取与 acp-report.txt 写入，ACP 双向权限审批与流式推送全部正常。",
+                        List.of(), null, Usage.of(120, 42), 12);
+            }
+
+            @Override
+            public AssistantMessage stream(List<Message> messages, List<AgentTool> tools, Consumer<String> onText) {
+                AssistantMessage reply = chat(messages, tools);
+                String text = reply.message();
+                if (!text.isEmpty() && onText != null) {
+                    int mid = text.length() / 2;
+                    onText.accept(text.substring(0, mid));
+                    onText.accept(text.substring(mid));
+                }
+                return reply;
+            }
+        };
+
+        AcpSessionFactory acpFactory = (sessionId, cwd, clientMcp, approver, store) -> {
+            Workspace ws = new Workspace(cwd);
+            var bus = new EventBus();
+            var hooks = new HookRegistry();
+            var pm = new PluginManager(DefaultTools.create(ws), bus, hooks);
+            pm.register(new SafetyGuardPlugin());
+            pm.register(new SecretRedactorPlugin());
+            var agent = new Agent(acpDemoLlm, pm, approver, AuditLogger.NOOP,
+                    new ContextCompactor(), store, sessionId, "acp-demo", "offline-mock");
+            return new AcpSessionRuntime(agent, ws.root());
+        };
+
+        var clientToServerOut = new PipedOutputStream();
+        var serverIn = new PipedInputStream(clientToServerOut, 65536);
+        var serverOut = new PipedOutputStream();
+        var serverToClientIn = new PipedInputStream(serverOut, 65536);
+
+        var acpServer = new AcpServer(
+                serverIn,
+                serverOut,
+                new AcpServerConfig(demoWorkspace, acpSessionDir, false),
+                acpFactory);
+        Thread serverThread = Thread.ofVirtual().name("acp-demo-server").start(acpServer::run);
+
+        try (var clientWriter = new PrintWriter(new OutputStreamWriter(clientToServerOut, StandardCharsets.UTF_8), true);
+             var clientReader = new BufferedReader(new InputStreamReader(serverToClientIn, StandardCharsets.UTF_8))) {
+
+            // 1. initialize
+            clientWriter.println("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+            JsonNode initResp = json.readTree(clientReader.readLine());
+            IO.println("  1) initialize => protocolVersion=" + initResp.at("/result/protocolVersion").asInt()
+                    + ", agent=" + initResp.at("/result/agentInfo/name").asText()
+                    + " v" + initResp.at("/result/agentInfo/version").asText()
+                    + ", loadSession=" + initResp.at("/result/agentCapabilities/loadSession").asBoolean());
+
+            // 2. session/new
+            ObjectNode newParams = json.createObjectNode().put("cwd", demoWorkspace.toString());
+            ObjectNode newReq = json.createObjectNode().put("jsonrpc", "2.0").put("id", 2).put("method", "session/new");
+            newReq.set("params", newParams);
+            clientWriter.println(json.writeValueAsString(newReq));
+            JsonNode newResp = json.readTree(clientReader.readLine());
+            String sessionId = newResp.at("/result/sessionId").asText();
+            IO.println("  2) session/new => sessionId=" + sessionId);
+
+            // 3. session/prompt（含流式 agent_message_chunk、tool_call、双向 session/request_permission、tool_call_update）
+            ObjectNode textBlock = json.createObjectNode().put("type", "text")
+                    .put("text", "请读取 README.txt 并创建 acp-report.txt");
+            ObjectNode promptParams = json.createObjectNode().put("sessionId", sessionId);
+            promptParams.set("prompt", json.createArrayNode().add(textBlock));
+            ObjectNode promptReq = json.createObjectNode().put("jsonrpc", "2.0").put("id", 3).put("method", "session/prompt");
+            promptReq.set("params", promptParams);
+            clientWriter.println(json.writeValueAsString(promptReq));
+
+            StringBuilder streamed = new StringBuilder();
+            while (true) {
+                JsonNode frame = json.readTree(clientReader.readLine());
+                String method = frame.path("method").asText("");
+                if ("session/update".equals(method)) {
+                    JsonNode upd = frame.at("/params/update");
+                    String kind = upd.path("sessionUpdate").asText("");
+                    switch (kind) {
+                        case "agent_message_chunk" -> streamed.append(upd.at("/content/text").asText(""));
+                        case "tool_call" -> IO.println("     [update:tool_call] id=" + upd.path("toolCallId").asText()
+                                + " name=" + upd.path("name").asText()
+                                + " kind=" + upd.path("kind").asText()
+                                + " status=" + upd.path("status").asText());
+                        case "tool_call_update" -> IO.println("     [update:tool_call_update] id=" + upd.path("toolCallId").asText()
+                                + " status=" + upd.path("status").asText());
+                        default -> {
+                        }
+                    }
+                } else if ("session/request_permission".equals(method)) {
+                    JsonNode permId = frame.get("id");
+                    String title = frame.at("/params/toolCall/title").asText();
+                    IO.println("     [agent->client:session/request_permission] title=" + title + " => 自动选择 allow_once");
+                    ObjectNode outcome = json.createObjectNode()
+                            .put("outcome", "selected")
+                            .put("optionId", "allow_once");
+                    ObjectNode permResp = json.createObjectNode().put("jsonrpc", "2.0");
+                    permResp.set("id", permId);
+                    permResp.set("result", json.createObjectNode().set("outcome", outcome));
+                    clientWriter.println(json.writeValueAsString(permResp));
+                } else if (frame.path("id").asInt(-1) == 3) {
+                    IO.println("  3) session/prompt => stopReason=" + frame.at("/result/stopReason").asText()
+                            + " | streamedText=\"" + streamed + "\"");
+                    break;
+                }
+            }
+
+            // 4. session/list
+            clientWriter.println("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/list\",\"params\":{}}");
+            JsonNode listResp = json.readTree(clientReader.readLine());
+            IO.println("  4) session/list => sessions=" + listResp.at("/result/sessions").size()
+                    + ", title=\"" + listResp.at("/result/sessions/0/title").asText() + "\"");
+
+            // 5. session/load（观察历史回放通知）
+            ObjectNode loadReq = json.createObjectNode().put("jsonrpc", "2.0").put("id", 5).put("method", "session/load");
+            loadReq.set("params", json.createObjectNode().put("sessionId", sessionId).put("cwd", demoWorkspace.toString()));
+            clientWriter.println(json.writeValueAsString(loadReq));
+            int replayedChunks = 0;
+            while (true) {
+                JsonNode frame = json.readTree(clientReader.readLine());
+                if ("session/update".equals(frame.path("method").asText(""))) {
+                    replayedChunks++;
+                } else if (frame.path("id").asInt(-1) == 5) {
+                    IO.println("  5) session/load => sessionId=" + frame.at("/result/sessionId").asText()
+                            + ", replayedUpdates=" + replayedChunks);
+                    break;
+                }
+            }
+
+            // 6. session/close
+            ObjectNode closeReq = json.createObjectNode().put("jsonrpc", "2.0").put("id", 6).put("method", "session/close");
+            closeReq.set("params", json.createObjectNode().put("sessionId", sessionId));
+            clientWriter.println(json.writeValueAsString(closeReq));
+            JsonNode closeResp = json.readTree(clientReader.readLine());
+            IO.println("  6) session/close => " + closeResp.get("result"));
+        } finally {
+            serverThread.join(5000);
         }
     }
 
